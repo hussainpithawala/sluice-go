@@ -13,20 +13,19 @@ func TestAdaptiveBatch_NewDefaults(t *testing.T) {
 	require.Equal(t, 5000, ab.Size())
 }
 
-func TestAdaptiveBatch_HalveOnTimeout(t *testing.T) {
+func TestAdaptiveBatch_QuarterOnTimeout(t *testing.T) {
 	ab := NewAdaptiveBatch(1000, 100, 3*time.Second)
-	ab.Adjust(0, true)
-	assert.Equal(t, 500, ab.Size())
 	ab.Adjust(0, true)
 	assert.Equal(t, 250, ab.Size())
 	ab.Adjust(0, true)
-	assert.Equal(t, 125, ab.Size())
+	assert.Equal(t, 100, ab.Size(), "clamped to Min")
 }
 
 func TestAdaptiveBatch_FloorAtMin(t *testing.T) {
-	ab := NewAdaptiveBatch(200, 100, 3*time.Second)
-	ab.Adjust(0, true) // 100
-	ab.Adjust(0, true) // 50 → clamped to 100
+	ab := NewAdaptiveBatch(400, 100, 3*time.Second)
+	ab.Adjust(0, true) // 400/4 = 100
+	assert.Equal(t, 100, ab.Size())
+	ab.Adjust(0, true) // 100/4 = 25 → clamped to 100
 	assert.Equal(t, 100, ab.Size())
 }
 
@@ -67,11 +66,10 @@ func TestAdaptiveBatch_MinGrowByOne(t *testing.T) {
 
 func TestAdaptiveBatch_RecoverFromTimeout(t *testing.T) {
 	ab := NewAdaptiveBatch(1000, 100, 3*time.Second)
-	// Timeout halves several times
-	ab.Adjust(0, true) // 500
+	// Timeout quarters aggressively
 	ab.Adjust(0, true) // 250
-	ab.Adjust(0, true) // 125
-	assert.Equal(t, 125, ab.Size())
+	ab.Adjust(0, true) // 100 (clamped to Min)
+	assert.Equal(t, 100, ab.Size())
 
 	// Successful fast flushes grow back
 	for i := 0; i < 30; i++ {

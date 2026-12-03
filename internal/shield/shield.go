@@ -937,6 +937,35 @@ func (s *Shield) CommitDLQKeys(ctx context.Context, band int, corrKeys []string)
 	return nil
 }
 
+// ParkDLQKeys moves parked keys (exceeded MaxDLQAttempts) from the DLQ sorted
+// set into a dedicated parked set, preserving their payloads. Unlike
+// CommitDLQKeys, this does NOT delete payloads — they remain inspectable.
+func (s *Shield) ParkDLQKeys(ctx context.Context, band int, corrKeys []string) error {
+	if len(corrKeys) == 0 {
+		return nil
+	}
+	dlqKey := s.dlqKey(band)
+	parkedKey := fmt.Sprintf("sl:%s:parked:{%d}", s.namespace, band)
+	now := float64(time.Now().UnixMilli())
+
+	pipe := s.client.Pipeline()
+	members := make([]interface{}, len(corrKeys))
+	for i, k := range corrKeys {
+		members[i] = k
+		pipe.ZAdd(ctx, parkedKey, redis.Z{Score: now, Member: k})
+	}
+	pipe.ZRem(ctx, dlqKey, members...)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return fmt.Errorf("sluice/shield: park dlq keys band %d: %w", band, err)
+	}
+	return nil
+}
+
+// ParkedKey returns the parked sorted-set key for a band.
+func ParkedKey(namespace string, band int) string {
+	return fmt.Sprintf("sl:%s:parked:{%d}", namespace, band)
+}
+
 // BandCount returns the number of bands configured for this Shield instance.
 func (s *Shield) BandCount() int { return s.bandCount }
 

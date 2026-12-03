@@ -19,7 +19,14 @@ func TestFlushTimeout_FallbackToMultiplier(t *testing.T) {
 	e := &Engine{cfg: Config{
 		FlushWindow: 250 * time.Millisecond,
 	}}
-	assert.Equal(t, 1*time.Second, e.flushTimeout())
+	assert.Equal(t, minFlushTimeout, e.flushTimeout(), "derived 1s should be clamped to floor")
+}
+
+func TestFlushTimeout_FloorNotAppliedAboveMin(t *testing.T) {
+	e := &Engine{cfg: Config{
+		FlushWindow: 5 * time.Second,
+	}}
+	assert.Equal(t, 20*time.Second, e.flushTimeout(), "derived 20s is above floor, no clamping")
 }
 
 func TestFlushTimeout_ZeroFlushTimeout(t *testing.T) {

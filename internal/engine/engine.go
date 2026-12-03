@@ -250,7 +250,7 @@ func (e *Engine) drainBand(ctx context.Context, band int) DrainResult {
 			final = err
 			break
 		}
-		r, err := e.flushBand(ctx, band)
+		r, err := e.lockedFlush(ctx, band, true)
 		flushed += int64(r.Flushed)
 		deadLettered += int64(r.DeadLettered)
 		if err != nil {
@@ -359,37 +359,59 @@ func (e *Engine) effectiveBatchSize() int {
 	return e.cfg.MaxBatchSize
 }
 
+const minFlushTimeout = 10 * time.Second
+
 func (e *Engine) flushTimeout() time.Duration {
 	if e.cfg.FlushTimeout > 0 {
 		return e.cfg.FlushTimeout
 	}
-	return e.cfg.FlushWindow * 4
+	derived := e.cfg.FlushWindow * 4
+	if derived < minFlushTimeout {
+		return minFlushTimeout
+	}
+	return derived
 }
 
 // lockedFlush acquires the per-band advisory lock before flushing (when
-// FlushLock is enabled) and skips the cycle if another pod holds it.
-// On shutdown (drain=true) the lock is bypassed so the final flush always runs.
+// FlushLock is enabled). During shutdown drain, it attempts a short lock
+// acquisition to avoid duplicating another pod's in-progress flush, but
+// falls back to lockless flush if the lock is unavailable.
 func (e *Engine) lockedFlush(ctx context.Context, band int, drain bool) (FlushResult, error) {
-	if !e.cfg.FlushLock || drain {
+	if !e.cfg.FlushLock {
 		return e.flushBand(ctx, band)
 	}
 	bandStr := fmt.Sprintf("%d", band)
-	acquired, err := e.shield.TryFlushLock(ctx, band, e.flushTimeout()+5*time.Second)
+
+	lockTTL := e.flushTimeout() + 5*time.Second
+	if drain {
+		lockTTL = 2 * time.Second
+	}
+
+	acquired, err := e.shield.TryFlushLock(ctx, band, lockTTL)
 	if err != nil {
 		e.metrics.RecordFlushLockSkip(e.cfg.Namespace, bandStr)
+		if drain {
+			return e.flushBand(ctx, band)
+		}
 		return FlushResult{}, err
 	}
 	if !acquired {
 		e.metrics.RecordFlushLockSkip(e.cfg.Namespace, bandStr)
+		if drain {
+			return e.flushBand(ctx, band)
+		}
 		return FlushResult{}, nil
 	}
-	defer func(shield *shield.Shield, ctx context.Context, band int) {
-		err := shield.ReleaseFlushLock(ctx, band)
-		if err != nil {
+
+	defer func() {
+		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer releaseCancel()
+		if err := e.shield.ReleaseFlushLock(releaseCtx, band); err != nil {
 			slog.Warn("sluice: release flush lock error",
 				"namespace", e.cfg.Namespace, "band", band)
 		}
-	}(e.shield, ctx, band)
+	}()
+
 	return e.flushBand(ctx, band)
 }
 
@@ -626,8 +648,8 @@ func (e *Engine) trackTransientRetries(band int, bandStr string, transientKeys m
 }
 
 // enforceRetryCap routes transient keys that exceeded MaxRetryAttempts to the
-// DLQ. Capped keys are removed from transientKeys so they are not counted as
-// still-retrying in the success/fail partition.
+// DLQ. Capped keys remain in transientKeys so subtractKeys excludes them from
+// successKeys — preventing commitFlushed from overwriting the DLQ TTL.
 func (e *Engine) enforceRetryCap(ctx context.Context, band int, bandStr string, transientKeys map[string]bool, seqs map[string]string) int {
 	if e.cfg.MaxRetryAttempts <= 0 {
 		return 0
@@ -645,7 +667,6 @@ func (e *Engine) enforceRetryCap(ctx context.Context, band int, bandStr string, 
 	for i, k := range cappedKeys {
 		items[i] = shield.VersionedKey{CorrelationKey: k, Seq: seqs[k]}
 		delete(e.attempts[band], k)
-		delete(transientKeys, k)
 	}
 	slog.Warn("sluice: transient errors exceeded retry cap — routing to DLQ",
 		"namespace", e.cfg.Namespace, "band", band,
@@ -688,11 +709,14 @@ func (e *Engine) deadLetterPermanent(ctx context.Context, band int, bandStr stri
 	if len(permanentKeys) == 0 {
 		return
 	}
+	dlqCtx, dlqCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dlqCancel()
+
 	items := make([]shield.VersionedKey, len(permanentKeys))
 	for i, k := range permanentKeys {
 		items[i] = shield.VersionedKey{CorrelationKey: k, Seq: seqs[k]}
 	}
-	e.deadLetter(ctx, band, bandStr, items, "permanent_sink_error")
+	e.deadLetter(dlqCtx, band, bandStr, items, "permanent_sink_error")
 }
 
 // commitFlushed commits successfully flushed keys with their post-flush TTL:
@@ -708,11 +732,17 @@ func (e *Engine) commitFlushed(ctx context.Context, band int, successKeys []stri
 	if len(successKeys) == 0 {
 		return
 	}
+
+	// The flush context may have expired while BulkWrite was completing.
+	// The sink already applied these writes; failing to commit them causes
+	// the livelock (same batch re-applied every cycle). Use a fresh context.
+	commitCtx, commitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer commitCancel()
+
 	var hot []bool
 	if e.cfg.HotAwareFlush {
 		var err error
-		if hot, err = e.shield.HotKeys(ctx, successKeys); err != nil {
-			// Fall back to the cold TTL; the next Read or write refreshes it.
+		if hot, err = e.shield.HotKeys(commitCtx, successKeys); err != nil {
 			e.metrics.RecordRedisOp(e.cfg.Namespace, "hot_keys", 0, err)
 			hot = nil
 		}
@@ -729,13 +759,11 @@ func (e *Engine) commitFlushed(ctx context.Context, band int, successKeys []stri
 		items[i] = shield.FlushedKey{CorrelationKey: ck, Seq: seqs[ck], TTL: ttl}
 	}
 
-	if err := e.shield.RefreshHotMarkers(ctx, hotKeys, e.cfg.ActivityWindow); err != nil {
+	if err := e.shield.RefreshHotMarkers(commitCtx, hotKeys, e.cfg.ActivityWindow); err != nil {
 		e.metrics.RecordRedisOp(e.cfg.Namespace, "refresh_hot_markers", 0, err)
 	}
 	t := time.Now()
-	changed, err := e.shield.CommitFlushed(ctx, band, items)
-	// On error nothing is lost: uncommitted keys stay dirty and are
-	// re-flushed (upserts are idempotent).
+	changed, err := e.shield.CommitFlushed(commitCtx, band, items)
 	e.metrics.RecordRedisOp(e.cfg.Namespace, "commit_flushed", time.Since(t), err)
 	if len(changed) > 0 {
 		slog.Debug("sluice: keys rewritten during flush left dirty",

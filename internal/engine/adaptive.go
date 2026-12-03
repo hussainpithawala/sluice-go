@@ -44,7 +44,7 @@ func (a *AdaptiveBatch) Adjust(duration time.Duration, timedOut bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if timedOut {
-		a.current /= 2
+		a.current /= 4
 		if a.current < a.Min {
 			a.current = a.Min
 		}

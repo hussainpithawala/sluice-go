@@ -350,7 +350,7 @@ func (p *Processor) deferFailedKeys(ctx context.Context, band int, records []shi
 	if len(parkedKeys) > 0 {
 		p.cfg.Logger.Warn("dlq: parking keys — exceeded max DLQ attempts",
 			"band", band, "count", len(parkedKeys), "max_attempts", p.cfg.MaxDLQAttempts)
-		_ = p.shield.CommitDLQKeys(ctx, band, parkedKeys)
+		_ = p.shield.ParkDLQKeys(ctx, band, parkedKeys)
 	}
 
 	return len(parkedKeys)
