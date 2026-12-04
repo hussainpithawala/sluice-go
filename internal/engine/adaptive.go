@@ -6,14 +6,16 @@ import (
 )
 
 // AdaptiveBatch adjusts the effective batch size based on recent flush durations.
-// On timeout the size halves (floor at Min); on a fast flush it grows 10%
-// (ceiling at Max); otherwise it holds steady.
+// On timeout the size quarters (floor at Min); on a fast flush it grows 10%
+// (ceiling at Max) when GrowEnabled is true; otherwise it holds steady.
+// Shrinking on timeout is always active regardless of GrowEnabled.
 type AdaptiveBatch struct {
-	Max     int
-	Min     int
-	Target  time.Duration
-	mu      sync.Mutex
-	current int
+	Max         int
+	Min         int
+	Target      time.Duration
+	GrowEnabled bool
+	mu          sync.Mutex
+	current     int
 }
 
 // NewAdaptiveBatch creates an AdaptiveBatch starting at max.
@@ -50,7 +52,7 @@ func (a *AdaptiveBatch) Adjust(duration time.Duration, timedOut bool) {
 		}
 		return
 	}
-	if duration < a.Target {
+	if a.GrowEnabled && duration < a.Target {
 		next := a.current + a.current/10
 		if next > a.Max {
 			next = a.Max

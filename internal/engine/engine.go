@@ -140,14 +140,12 @@ func New(
 	for i := range signals {
 		signals[i] = make(chan struct{}, 1)
 	}
-	var ab *AdaptiveBatch
-	if cfg.AdaptiveBatch {
-		target := cfg.FlushTimeout
-		if target <= 0 {
-			target = cfg.FlushWindow * 4
-		}
-		ab = NewAdaptiveBatch(cfg.MaxBatchSize, 100, target*3/5)
+	target := cfg.FlushTimeout
+	if target <= 0 {
+		target = cfg.FlushWindow * 4
 	}
+	ab := NewAdaptiveBatch(cfg.MaxBatchSize, 100, target*3/5)
+	ab.GrowEnabled = cfg.AdaptiveBatch
 	attempts := make([]map[string]int, cfg.BandCount)
 	for i := range attempts {
 		attempts[i] = make(map[string]int)
@@ -372,10 +370,15 @@ func (e *Engine) flushTimeout() time.Duration {
 	return derived
 }
 
+// ErrFlushLockHeld is returned during drain when the advisory lock is held by
+// another pod. The drain loop treats this as a transient skip and retries with
+// backoff, avoiding duplicate flushes of the same batch.
+var ErrFlushLockHeld = errors.New("sluice: flush lock held by another pod")
+
 // lockedFlush acquires the per-band advisory lock before flushing (when
-// FlushLock is enabled). During shutdown drain, it attempts a short lock
-// acquisition to avoid duplicating another pod's in-progress flush, but
-// falls back to lockless flush if the lock is unavailable.
+// FlushLock is enabled). During shutdown drain, it returns ErrFlushLockHeld
+// rather than falling back to a lockless flush, so the drain loop retries
+// with backoff and avoids duplicate writes.
 func (e *Engine) lockedFlush(ctx context.Context, band int, drain bool) (FlushResult, error) {
 	if !e.cfg.FlushLock {
 		return e.flushBand(ctx, band)
@@ -391,14 +394,14 @@ func (e *Engine) lockedFlush(ctx context.Context, band int, drain bool) (FlushRe
 	if err != nil {
 		e.metrics.RecordFlushLockSkip(e.cfg.Namespace, bandStr)
 		if drain {
-			return e.flushBand(ctx, band)
+			return FlushResult{}, ErrFlushLockHeld
 		}
 		return FlushResult{}, err
 	}
 	if !acquired {
 		e.metrics.RecordFlushLockSkip(e.cfg.Namespace, bandStr)
 		if drain {
-			return e.flushBand(ctx, band)
+			return FlushResult{}, ErrFlushLockHeld
 		}
 		return FlushResult{}, nil
 	}
