@@ -112,6 +112,7 @@ func (m *logMetrics) RecordDeadLetter(ns, band string, count int) {
 func (m *logMetrics) RecordDLQProcess(ns, strategy string, processed, succeeded, failed int) {
 	m.log.Info("dlq-process-complete", "ns", ns, "strategy", strategy, "processed", processed, "succeeded", succeeded, "failed", failed)
 }
+func (m *logMetrics) RecordDLQParked(_ string, _, _ int) {}
 
 func (m *logMetrics) RecordHotSetSize(namespace string, size int) {
 	m.log.Info("hot-set-size", "ns", namespace, "size", size)

@@ -940,6 +940,7 @@ func (s *Shield) CommitDLQKeys(ctx context.Context, band int, corrKeys []string)
 // ParkDLQKeys moves parked keys (exceeded MaxDLQAttempts) from the DLQ sorted
 // set into a dedicated parked set, preserving their payloads. Unlike
 // CommitDLQKeys, this does NOT delete payloads — they remain inspectable.
+// Payloads are persisted (TTL removed) so they survive indefinitely.
 func (s *Shield) ParkDLQKeys(ctx context.Context, band int, corrKeys []string) error {
 	if len(corrKeys) == 0 {
 		return nil
@@ -953,6 +954,7 @@ func (s *Shield) ParkDLQKeys(ctx context.Context, band int, corrKeys []string) e
 	for i, k := range corrKeys {
 		members[i] = k
 		pipe.ZAdd(ctx, parkedKey, redis.Z{Score: now, Member: k})
+		pipe.Persist(ctx, s.payloadKey(k))
 	}
 	pipe.ZRem(ctx, dlqKey, members...)
 	if _, err := pipe.Exec(ctx); err != nil {
@@ -961,9 +963,87 @@ func (s *Shield) ParkDLQKeys(ctx context.Context, band int, corrKeys []string) e
 	return nil
 }
 
+// ParkedDepth returns the number of parked keys for a band.
+func (s *Shield) ParkedDepth(ctx context.Context, band int) (int64, error) {
+	parkedKey := fmt.Sprintf("sl:%s:parked:{%d}", s.namespace, band)
+	return s.client.ZCard(ctx, parkedKey).Result()
+}
+
+// DrainParked removes and returns up to limit parked keys from a band,
+// deleting their payloads. Use for manual remediation or garbage collection.
+func (s *Shield) DrainParked(ctx context.Context, band int, limit int64) ([]FlushRecord, error) {
+	parkedKey := fmt.Sprintf("sl:%s:parked:{%d}", s.namespace, band)
+
+	members, err := s.client.ZRangeByScore(ctx, parkedKey, &redis.ZRangeBy{
+		Min:   scoreNegInf,
+		Max:   scorePosInf,
+		Count: limit,
+	}).Result()
+	if err != nil {
+		return nil, fmt.Errorf("sluice/shield: drain parked band %d: %w", band, err)
+	}
+	if len(members) == 0 {
+		return nil, nil
+	}
+
+	pipe := s.client.Pipeline()
+	payloadCmds := make([]*redis.MapStringStringCmd, len(members))
+	for i, k := range members {
+		payloadCmds[i] = pipe.HGetAll(ctx, s.payloadKey(k))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, fmt.Errorf("sluice/shield: drain parked payloads band %d: %w", band, err)
+	}
+
+	records := make([]FlushRecord, 0, len(members))
+	for i, k := range members {
+		m := payloadCmds[i].Val()
+		records = append(records, FlushRecord{
+			CorrelationKey: k,
+			Payload:        []byte(m["d"]),
+		})
+	}
+
+	cleanPipe := s.client.Pipeline()
+	zremMembers := make([]interface{}, len(members))
+	for i, k := range members {
+		zremMembers[i] = k
+		cleanPipe.Del(ctx, s.payloadKey(k))
+	}
+	cleanPipe.ZRem(ctx, parkedKey, zremMembers...)
+	if _, err := cleanPipe.Exec(ctx); err != nil {
+		return records, fmt.Errorf("sluice/shield: drain parked cleanup band %d: %w", band, err)
+	}
+
+	return records, nil
+}
+
 // ParkedKey returns the parked sorted-set key for a band.
 func ParkedKey(namespace string, band int) string {
 	return fmt.Sprintf("sl:%s:parked:{%d}", namespace, band)
+}
+
+// GetAdaptiveBatchSize reads the shared adaptive batch size from Redis.
+// Returns 0 if the key does not exist.
+func (s *Shield) GetAdaptiveBatchSize(ctx context.Context) (int, error) {
+	key := fmt.Sprintf("sl:%s:adaptive_batch", s.namespace)
+	val, err := s.client.Get(ctx, key).Int()
+	if errors.Is(err, redis.Nil) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("sluice/shield: get adaptive batch size: %w", err)
+	}
+	return val, nil
+}
+
+// SetAdaptiveBatchSize writes the shared adaptive batch size to Redis.
+func (s *Shield) SetAdaptiveBatchSize(ctx context.Context, size int) error {
+	key := fmt.Sprintf("sl:%s:adaptive_batch", s.namespace)
+	if err := s.client.Set(ctx, key, size, 0).Err(); err != nil {
+		return fmt.Errorf("sluice/shield: set adaptive batch size: %w", err)
+	}
+	return nil
 }
 
 // BandCount returns the number of bands configured for this Shield instance.

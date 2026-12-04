@@ -27,6 +27,7 @@ const (
 type dlqNoopMetrics struct{}
 
 func (dlqNoopMetrics) RecordDLQProcess(string, string, int, int, int) {}
+func (dlqNoopMetrics) RecordDLQParked(string, int, int)               {}
 
 // allFailSink returns per-key permanent errors for every model.
 type allFailSink struct {

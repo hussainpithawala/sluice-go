@@ -76,6 +76,18 @@ func TestAdaptiveBatch_MinGrowByOne(t *testing.T) {
 	assert.Equal(t, 6, ab.Size())
 }
 
+func TestAdaptiveBatch_SeedClampsToRange(t *testing.T) {
+	ab := NewAdaptiveBatch(1000, 100, 3*time.Second)
+	ab.Seed(500)
+	assert.Equal(t, 500, ab.Size())
+
+	ab.Seed(50) // below min
+	assert.Equal(t, 100, ab.Size())
+
+	ab.Seed(2000) // above max
+	assert.Equal(t, 1000, ab.Size())
+}
+
 func TestAdaptiveBatch_RecoverFromTimeout(t *testing.T) {
 	ab := NewAdaptiveBatch(1000, 100, 3*time.Second)
 	ab.GrowEnabled = true

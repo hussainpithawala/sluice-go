@@ -1053,6 +1053,7 @@ func (s *Sluice) ProcessDLQ(ctx context.Context, strategy DLQStrategy, opts ...D
 		Processed: result.Processed,
 		Succeeded: result.Succeeded,
 		Failed:    result.Failed,
+		Parked:    result.Parked,
 	}, nil
 }
 

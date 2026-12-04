@@ -77,6 +77,7 @@ var ErrPayloadMissing = errors.New("sluice: unflushed payload missing from Redis
 type FlushResult struct {
 	Flushed      int
 	DeadLettered int
+	DrainedFull  bool // true when the number of drained records equalled the batch size
 }
 
 // DrainResult describes the outcome of a shutdown drain across all bands.
@@ -125,6 +126,7 @@ type Engine struct {
 	lastBatchWarn     []time.Time      // rate-limit: one WARN per band per FlushWindow
 	lastTransientWarn []time.Time      // rate-limit: one WARN per band per FlushWindow
 	attempts          []map[string]int // per-band, per-key transient retry counter
+	lastSharedBatch   int              // last adaptive size written to Redis; avoids redundant writes
 }
 
 // New constructs an Engine. Call Start() to begin band goroutines.
@@ -146,6 +148,9 @@ func New(
 	}
 	ab := NewAdaptiveBatch(cfg.MaxBatchSize, 100, target*3/5)
 	ab.GrowEnabled = cfg.AdaptiveBatch
+	if shared, err := sh.GetAdaptiveBatchSize(context.Background()); err == nil && shared > 0 {
+		ab.Seed(shared)
+	}
 	attempts := make([]map[string]int, cfg.BandCount)
 	for i := range attempts {
 		attempts[i] = make(map[string]int)
@@ -252,7 +257,6 @@ func (e *Engine) drainBand(ctx context.Context, band int) DrainResult {
 		flushed += int64(r.Flushed)
 		deadLettered += int64(r.DeadLettered)
 		if err != nil {
-			final = err
 			sleepOrDone(ctx, backoffWithJitter(backoff))
 			backoff = min(backoff*2, drainBackoffMax)
 			continue
@@ -420,6 +424,17 @@ func (e *Engine) lockedFlush(ctx context.Context, band int, drain bool) (FlushRe
 
 func (e *Engine) runBand(band int) {
 	defer e.wg.Done()
+
+	// Stagger band goroutines to avoid thundering-herd flush storms.
+	jitter := time.Duration(rand.Int64N(int64(e.cfg.FlushWindow)))
+	select {
+	case <-e.stopCh:
+		r := e.drainBand(e.drainCtx, band)
+		e.drainResults <- r
+		return
+	case <-time.After(jitter):
+	}
+
 	ticker := time.NewTicker(e.cfg.FlushWindow)
 	defer ticker.Stop()
 
@@ -432,18 +447,26 @@ func (e *Engine) runBand(band int) {
 			return
 		case <-ticker.C:
 			ctx, cancel := context.WithTimeout(e.flushCtx, e.flushTimeout())
-			if _, err := e.lockedFlush(ctx, band, false); err != nil {
+			r, err := e.lockedFlush(ctx, band, false)
+			if err != nil {
 				slog.Debug("sluice: flush error on ticker",
 					"namespace", e.cfg.Namespace, "band", band, "err", err)
 			}
 			cancel()
+			if err == nil && r.DrainedFull {
+				e.SignalVolume(band)
+			}
 		case <-e.volumeSignals[band]:
 			ctx, cancel := context.WithTimeout(e.flushCtx, e.flushTimeout())
-			if _, err := e.lockedFlush(ctx, band, false); err != nil {
+			r, err := e.lockedFlush(ctx, band, false)
+			if err != nil {
 				slog.Debug("sluice: flush error on volume signal",
 					"namespace", e.cfg.Namespace, "band", band, "err", err)
 			}
 			cancel()
+			if err == nil && r.DrainedFull {
+				e.SignalVolume(band)
+			}
 		}
 	}
 }
@@ -472,12 +495,19 @@ func (e *Engine) flushBand(ctx context.Context, band int) (FlushResult, error) {
 		}
 		if e.adaptive != nil && batchSize > 0 {
 			e.adaptive.Adjust(time.Since(start), timedOut)
+			if cur := e.adaptive.Size(); cur != e.lastSharedBatch {
+				e.lastSharedBatch = cur
+				writeCtx, writeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = e.shield.SetAdaptiveBatchSize(writeCtx, cur)
+				writeCancel()
+			}
 		}
 	}()
 
 	e.emitBandGauges(ctx, band, bandStr)
 
-	records, err := e.shield.DrainBand(ctx, band, e.effectiveBatchSize())
+	effectiveBatch := e.effectiveBatchSize()
+	records, err := e.shield.DrainBand(ctx, band, effectiveBatch)
 	if err != nil {
 		e.metrics.RecordFlush(e.cfg.Namespace, bandStr, 0, time.Since(start), err)
 		return FlushResult{}, err
@@ -485,11 +515,12 @@ func (e *Engine) flushBand(ctx context.Context, band int) (FlushResult, error) {
 	if len(records) == 0 {
 		return FlushResult{}, nil
 	}
+	drainedFull := len(records) == effectiveBatch
 
 	models, corrKeys, seqs := e.resolveRecords(ctx, band, bandStr, records)
 	deadLettered := len(records) - len(models) // contract errors + missing payloads
 	if len(models) == 0 {
-		return FlushResult{DeadLettered: deadLettered}, nil
+		return FlushResult{DeadLettered: deadLettered, DrainedFull: drainedFull}, nil
 	}
 	batchSize = len(models)
 
@@ -501,7 +532,7 @@ func (e *Engine) flushBand(ctx context.Context, band int) (FlushResult, error) {
 		if e.callback != nil {
 			e.callback(corrKeys, result, flushErr)
 		}
-		return FlushResult{DeadLettered: deadLettered}, flushErr
+		return FlushResult{DeadLettered: deadLettered, DrainedFull: drainedFull}, flushErr
 	}
 	if err := sink.CheckAttribution(models, result); err != nil {
 		slog.Error("sluice: flush aborted due to unattributed sink error",
@@ -509,7 +540,7 @@ func (e *Engine) flushBand(ctx context.Context, band int) (FlushResult, error) {
 		if e.callback != nil {
 			e.callback(corrKeys, result, err)
 		}
-		return FlushResult{DeadLettered: deadLettered}, err
+		return FlushResult{DeadLettered: deadLettered, DrainedFull: drainedFull}, err
 	}
 
 	permanentKeys, transientKeys := e.partitionErrors(result)
@@ -526,7 +557,7 @@ func (e *Engine) flushBand(ctx context.Context, band int) (FlushResult, error) {
 	if e.callback != nil {
 		e.callback(corrKeys, result, nil)
 	}
-	return FlushResult{Flushed: len(successKeys), DeadLettered: deadLettered}, nil
+	return FlushResult{Flushed: len(successKeys), DeadLettered: deadLettered, DrainedFull: drainedFull}, nil
 }
 
 // emitBandGauges records the dirty queue depth and oldest entry age for a band.
