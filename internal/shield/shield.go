@@ -1000,7 +1000,7 @@ func (s *Shield) DrainParked(ctx context.Context, band int, limit int64) ([]Flus
 		m := payloadCmds[i].Val()
 		records = append(records, FlushRecord{
 			CorrelationKey: k,
-			Payload:        []byte(m["d"]),
+			Payload:        []byte(m["p"]),
 		})
 	}
 

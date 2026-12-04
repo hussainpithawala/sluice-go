@@ -602,7 +602,7 @@ func TestDLQProcessor_MixedDeferAndPark(t *testing.T) {
 	result, err := proc.Process(ctx)
 	require.NoError(t, err)
 
-	// The parked key counts as succeeded, the deferred key counts as failed.
-	assert.Positive(t, result.Succeeded, "parked key should count as succeeded")
+	// The parked key counts as parked (not succeeded), the deferred key counts as failed.
+	assert.Positive(t, result.Parked, "parked key should be counted in Parked")
 	assert.Positive(t, result.Failed, "deferred key should count as failed")
 }

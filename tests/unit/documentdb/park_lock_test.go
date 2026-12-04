@@ -65,7 +65,7 @@ func TestParkDLQKeys_PersistsPayloads(t *testing.T) {
 	ttl := rc.TTL(ctx, payloadKey).Val()
 	assert.Equal(t, time.Duration(-1), ttl, "parked payload must be persistent (no TTL)")
 
-	readPayload := rc.HGet(ctx, payloadKey, "d").Val()
+	readPayload := rc.HGet(ctx, payloadKey, "p").Val()
 	assert.Equal(t, string(payload), readPayload)
 }
 

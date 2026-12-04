@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hussainpithawala/sluice-go/internal/shield"
@@ -126,7 +127,7 @@ type Engine struct {
 	lastBatchWarn     []time.Time      // rate-limit: one WARN per band per FlushWindow
 	lastTransientWarn []time.Time      // rate-limit: one WARN per band per FlushWindow
 	attempts          []map[string]int // per-band, per-key transient retry counter
-	lastSharedBatch   int              // last adaptive size written to Redis; avoids redundant writes
+	lastSharedBatch   atomic.Int64     // last adaptive size written to Redis; avoids redundant writes
 }
 
 // New constructs an Engine. Call Start() to begin band goroutines.
@@ -495,10 +496,10 @@ func (e *Engine) flushBand(ctx context.Context, band int) (FlushResult, error) {
 		}
 		if e.adaptive != nil && batchSize > 0 {
 			e.adaptive.Adjust(time.Since(start), timedOut)
-			if cur := e.adaptive.Size(); cur != e.lastSharedBatch {
-				e.lastSharedBatch = cur
+			if cur := int64(e.adaptive.Size()); cur != e.lastSharedBatch.Load() {
+				e.lastSharedBatch.Store(cur)
 				writeCtx, writeCancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = e.shield.SetAdaptiveBatchSize(writeCtx, cur)
+				_ = e.shield.SetAdaptiveBatchSize(writeCtx, int(cur))
 				writeCancel()
 			}
 		}
