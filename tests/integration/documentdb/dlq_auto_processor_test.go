@@ -215,6 +215,7 @@ func (c *dlqProcessCounter) RecordDLQProcess(_, _ string, processed, _, _ int) {
 	defer c.mu.Unlock()
 	c.processed += processed
 }
+func (c *dlqProcessCounter) RecordDLQParked(string, int, int) {}
 
 func (c *dlqProcessCounter) total() int {
 	c.mu.Lock()

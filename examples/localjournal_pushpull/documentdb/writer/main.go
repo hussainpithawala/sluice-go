@@ -128,6 +128,7 @@ func (m *logMetrics) RecordDeadLetter(ns, band string, count int) {
 	m.log.Warn("dead-letter", "ns", ns, "band", band, "count", count)
 }
 func (m *logMetrics) RecordDLQProcess(ns, s string, p, ok, f int)                {}
+func (m *logMetrics) RecordDLQParked(_ string, _, _ int)                         {}
 func (m *logMetrics) RecordWarmUp(ns string, d time.Duration, err error)         {}
 func (m *logMetrics) RecordRead(ns string, d time.Duration, hot bool, err error) {}
 func (m *logMetrics) RecordHotSetSize(ns string, size int)                       {}

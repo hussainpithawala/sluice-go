@@ -119,6 +119,7 @@ func (m *logMetrics) RecordDeadLetter(ns, band string, count int) {
 func (m *logMetrics) RecordDLQProcess(ns, strategy string, processed, succeeded, failed int) {
 	m.log.Info("dlq-process", "ns", ns, "strategy", strategy, "processed", processed, "succeeded", succeeded, "failed", failed)
 }
+func (m *logMetrics) RecordDLQParked(_ string, _, _ int) {}
 
 func simulatedConsumer(ctx context.Context, workerID int, sl *sluice.Sluice, log *slog.Logger, written *atomic.Int64, wg *sync.WaitGroup) {
 	defer wg.Done()

@@ -43,6 +43,7 @@ type WriteContract func(correlationKey string, payload []byte) (*sink.WriteModel
 // MetricsRecorder is the subset of telemetry methods the DLQ processor needs.
 type MetricsRecorder interface {
 	RecordDLQProcess(namespace, strategy string, processed, succeeded, failed int)
+	RecordDLQParked(namespace string, band, count int)
 }
 
 // Result carries the outcome of a ProcessDLQ invocation.
@@ -50,6 +51,7 @@ type Result struct {
 	Processed int // total records handled across all bands
 	Succeeded int // successfully committed/re-queued
 	Failed    int // records that failed during DLQ processing
+	Parked    int // records parked (exceeded MaxDLQAttempts)
 }
 
 // Config holds DLQ processor options.
@@ -269,7 +271,8 @@ func (p *Processor) handleUpsert(ctx context.Context, band int, records []shield
 	}
 	parked := p.deferFailedKeys(ctx, band, records, failedKeys)
 	total.Processed += len(corrKeys)
-	total.Succeeded += len(successKeys) + parked
+	total.Succeeded += len(successKeys)
+	total.Parked += parked
 	total.Failed += len(failedKeys) - parked
 	return nil
 }
@@ -298,7 +301,7 @@ func (p *Processor) handleReInsert(ctx context.Context, band int, records []shie
 		}
 		parked := p.deferFailedKeys(ctx, band, records, failedSet)
 		total.Failed -= parked
-		total.Succeeded += parked
+		total.Parked += parked
 	}
 
 	if len(committable) > 0 {
@@ -354,6 +357,7 @@ func (p *Processor) deferFailedKeys(ctx context.Context, band int, records []shi
 		p.cfg.Logger.Warn("dlq: parking keys — exceeded max DLQ attempts",
 			"band", band, "count", len(parkedKeys), "max_attempts", p.cfg.MaxDLQAttempts)
 		_ = p.shield.ParkDLQKeys(ctx, band, parkedKeys)
+		p.metrics.RecordDLQParked(p.shield.Namespace(), band, len(parkedKeys))
 	}
 
 	return len(parkedKeys)

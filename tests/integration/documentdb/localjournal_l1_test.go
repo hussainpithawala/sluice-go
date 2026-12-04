@@ -102,6 +102,7 @@ func (r *countingRecorder) RecordOldestDirtyAge(string, string, time.Duration)  
 func (r *countingRecorder) RecordIndexUpdateFailed(string, string)                {}
 func (r *countingRecorder) RecordDegradedIdempotentWrite(string)                  {}
 func (r *countingRecorder) RecordDLQProcess(string, string, int, int, int)        {}
+func (r *countingRecorder) RecordDLQParked(string, int, int)                      {}
 
 // snapshot returns a thread-safe copy of the counters.
 func (r *countingRecorder) snapshot() (hits, misses int) {

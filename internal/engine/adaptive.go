@@ -41,6 +41,21 @@ func (a *AdaptiveBatch) Size() int {
 	return a.current
 }
 
+// Seed sets the current batch size to the given value, clamped to [Min, Max].
+// Use this to initialise from a shared store (Redis) so a new pod starts at
+// the size its peers converged to rather than at Max.
+func (a *AdaptiveBatch) Seed(size int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if size < a.Min {
+		size = a.Min
+	}
+	if size > a.Max {
+		size = a.Max
+	}
+	a.current = size
+}
+
 // Adjust recalculates the batch size after a flush.
 func (a *AdaptiveBatch) Adjust(duration time.Duration, timedOut bool) {
 	a.mu.Lock()

@@ -210,6 +210,7 @@ type DLQResult struct {
 	Processed int
 	Succeeded int
 	Failed    int
+	Parked    int
 }
 
 // DLQOption configures the behaviour of ProcessDLQ.
