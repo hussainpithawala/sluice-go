@@ -313,10 +313,11 @@ func (p *Processor) handleReInsert(ctx context.Context, band int, records []shie
 }
 
 // deferFailedKeys applies exponential backoff to keys that failed during DLQ
-// replay. Keys exceeding MaxDLQAttempts are parked (committed out of the DLQ).
+// replay and parks keys exceeding MaxDLQAttempts. Parking works independently
+// of backoff — MaxDLQAttempts takes effect even when BackoffBase is zero.
 // Returns the count of parked keys.
 func (p *Processor) deferFailedKeys(ctx context.Context, band int, records []shield.FlushRecord, failedSet map[string]bool) int {
-	if p.cfg.BackoffBase <= 0 || len(failedSet) == 0 {
+	if len(failedSet) == 0 {
 		return 0
 	}
 
@@ -334,11 +335,13 @@ func (p *Processor) deferFailedKeys(ctx context.Context, band int, records []shi
 			parkedKeys = append(parkedKeys, rec.CorrelationKey)
 			continue
 		}
-		delay := backoffDelay(p.cfg.BackoffBase, p.cfg.BackoffMax, attempt)
-		retryAt := float64(time.Now().Add(delay).UnixMilli())
-		deferKeys = append(deferKeys, rec.CorrelationKey)
-		deferAttempts = append(deferAttempts, attempt)
-		deferRetryAt = append(deferRetryAt, retryAt)
+		if p.cfg.BackoffBase > 0 {
+			delay := backoffDelay(p.cfg.BackoffBase, p.cfg.BackoffMax, attempt)
+			retryAt := float64(time.Now().Add(delay).UnixMilli())
+			deferKeys = append(deferKeys, rec.CorrelationKey)
+			deferAttempts = append(deferAttempts, attempt)
+			deferRetryAt = append(deferRetryAt, retryAt)
+		}
 	}
 
 	if len(deferKeys) > 0 {

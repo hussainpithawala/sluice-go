@@ -31,13 +31,22 @@ func TestAdaptiveBatch_FloorAtMin(t *testing.T) {
 
 func TestAdaptiveBatch_GrowOnFastFlush(t *testing.T) {
 	ab := NewAdaptiveBatch(1000, 100, 3*time.Second)
+	ab.GrowEnabled = true
 	ab.current = 500
 	ab.Adjust(1*time.Second, false) // under target → grow 10%
 	assert.Equal(t, 550, ab.Size())
 }
 
+func TestAdaptiveBatch_NoGrowWhenDisabled(t *testing.T) {
+	ab := NewAdaptiveBatch(1000, 100, 3*time.Second)
+	ab.current = 500
+	ab.Adjust(1*time.Second, false) // under target but GrowEnabled=false → hold
+	assert.Equal(t, 500, ab.Size())
+}
+
 func TestAdaptiveBatch_CeilAtMax(t *testing.T) {
 	ab := NewAdaptiveBatch(1000, 100, 3*time.Second)
+	ab.GrowEnabled = true
 	ab.current = 995
 	ab.Adjust(1*time.Second, false) // 995 + 99 = 1094 → clamped to 1000
 	assert.Equal(t, 1000, ab.Size())
@@ -45,6 +54,7 @@ func TestAdaptiveBatch_CeilAtMax(t *testing.T) {
 
 func TestAdaptiveBatch_HoldSteadyAtTarget(t *testing.T) {
 	ab := NewAdaptiveBatch(1000, 100, 3*time.Second)
+	ab.GrowEnabled = true
 	ab.current = 500
 	ab.Adjust(3*time.Second, false) // at target → hold
 	assert.Equal(t, 500, ab.Size())
@@ -52,6 +62,7 @@ func TestAdaptiveBatch_HoldSteadyAtTarget(t *testing.T) {
 
 func TestAdaptiveBatch_HoldSteadyAboveTarget(t *testing.T) {
 	ab := NewAdaptiveBatch(1000, 100, 3*time.Second)
+	ab.GrowEnabled = true
 	ab.current = 500
 	ab.Adjust(4*time.Second, false) // above target → hold
 	assert.Equal(t, 500, ab.Size())
@@ -59,6 +70,7 @@ func TestAdaptiveBatch_HoldSteadyAboveTarget(t *testing.T) {
 
 func TestAdaptiveBatch_MinGrowByOne(t *testing.T) {
 	ab := NewAdaptiveBatch(1000, 1, 3*time.Second)
+	ab.GrowEnabled = true
 	ab.current = 5
 	ab.Adjust(1*time.Second, false) // 5 + 0 (int div) → ensure at least +1
 	assert.Equal(t, 6, ab.Size())
@@ -66,6 +78,7 @@ func TestAdaptiveBatch_MinGrowByOne(t *testing.T) {
 
 func TestAdaptiveBatch_RecoverFromTimeout(t *testing.T) {
 	ab := NewAdaptiveBatch(1000, 100, 3*time.Second)
+	ab.GrowEnabled = true
 	// Timeout quarters aggressively
 	ab.Adjust(0, true) // 250
 	ab.Adjust(0, true) // 100 (clamped to Min)
