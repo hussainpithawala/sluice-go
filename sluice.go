@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"log/slog"
@@ -80,9 +81,13 @@ func (b *Builder) WithIndexBulkContract(fn IndexBulkContract) *Builder {
 
 func (b *Builder) WithWriteContract(wc WriteContract) *Builder { b.writeContract = wc; return b }
 func (b *Builder) WithFlushWindow(d time.Duration) *Builder    { b.cfg.FlushWindow = d; return b }
+func (b *Builder) WithFlushTimeout(d time.Duration) *Builder   { b.cfg.FlushTimeout = d; return b }
 func (b *Builder) WithMaxBatchSize(n int) *Builder             { b.cfg.MaxBatchSize = n; return b }
 func (b *Builder) WithBandCount(n int) *Builder                { b.cfg.BandCount = n; return b }
 func (b *Builder) WithKeyTTL(d time.Duration) *Builder         { b.cfg.KeyTTL = d; return b }
+func (b *Builder) WithFlushLock(v bool) *Builder               { b.cfg.FlushLock = v; return b }
+func (b *Builder) WithAdaptiveBatch(v bool) *Builder           { b.cfg.AdaptiveBatch = v; return b }
+func (b *Builder) WithMaxRetryAttempts(n int) *Builder         { b.cfg.MaxRetryAttempts = n; return b }
 
 // WithDegradedModeDirect makes Write() fall back to a direct datastore write
 // when the Redis write fails — but only when no older version of the key is
@@ -151,6 +156,39 @@ func (b *Builder) WithDLQAutoProcess(interval time.Duration, strategy DLQStrateg
 	return b
 }
 
+// WithDLQLock enables a per-band advisory lock (SET NX PX) so that only one
+// replica processes a given band's DLQ per tick. Other replicas skip the band
+// and try again on the next tick. The lock auto-expires after the DLQ interval
+// so a crashed replica does not block others indefinitely.
+func (b *Builder) WithDLQLock(v bool) *Builder {
+	b.cfg.DLQLock = v
+	return b
+}
+
+// WithDLQTTL sets how long dead-letter payload hashes are kept in Redis.
+// Zero uses the default (7 days).
+func (b *Builder) WithDLQTTL(d time.Duration) *Builder {
+	b.cfg.DLQTTL = d
+	return b
+}
+
+// WithDLQBackoff enables exponential backoff for failed DLQ replays. After a
+// key fails, its next retry is deferred by base * 2^(attempt-1), capped at max.
+// Zero base disables backoff. Zero max defaults to 1h.
+func (b *Builder) WithDLQBackoff(base, max time.Duration) *Builder {
+	b.cfg.DLQBackoffBase = base
+	b.cfg.DLQBackoffMax = max
+	return b
+}
+
+// WithDLQMaxAttempts sets the maximum number of DLQ replay attempts per key.
+// Keys exceeding this limit are parked (committed out of the DLQ).
+// Zero means unlimited attempts.
+func (b *Builder) WithDLQMaxAttempts(n int) *Builder {
+	b.cfg.DLQMaxAttempts = n
+	return b
+}
+
 // WithHotSetSampleInterval sets how often the hot set size gauge is sampled.
 // Sampling SCANs the Redis keyspace, so keep this coarse on large deployments.
 // Zero uses the 30s default; a negative value disables sampling.
@@ -186,7 +224,7 @@ func (b *Builder) Build(ctx context.Context) (*Sluice, error) {
 		metrics = &noopMetrics{}
 	}
 
-	sh, err := shield.New(b.cfg.Redis.toInternal(), b.cfg.Namespace, b.cfg.BandCount, b.cfg.KeyTTL, b.cfg.ActivityWindow)
+	sh, err := shield.New(b.cfg.Redis.toInternal(), b.cfg.Namespace, b.cfg.BandCount, b.cfg.KeyTTL, b.cfg.ActivityWindow, b.cfg.DLQTTL, b.indexContract != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -200,6 +238,15 @@ func (b *Builder) Build(ctx context.Context) (*Sluice, error) {
 	if b.sk != nil && b.writeContract != nil {
 		if err := b.sk.Ping(ctx); err != nil {
 			return nil, fmt.Errorf("sluice: sink ping failed: %w", err)
+		}
+		if _, ok := b.sk.(sink.ClassifiedSink); !ok {
+			panic(fmt.Sprintf(
+				"sluice: sink %T does not implement sink.ClassifiedSink; "+
+					"SinkErrors with ClassUnknown will retry indefinitely. "+
+					"Set Class explicitly on all SinkErrors and add ClassifiesErrors() "+
+					"to your type to acknowledge this contract.",
+				b.sk,
+			))
 		}
 
 		if b.callback != nil {
@@ -345,6 +392,18 @@ func (b *Builder) validate() error {
 	if b.cfg.KeyTTL <= 0 {
 		b.cfg.KeyTTL = 30 * time.Second
 	}
+	if b.cfg.MaxRetryAttempts < 0 {
+		return fmt.Errorf("sluice: MaxRetryAttempts must be >= 0, got %d", b.cfg.MaxRetryAttempts)
+	}
+	if b.cfg.DLQTTL < 0 {
+		return fmt.Errorf("sluice: DLQTTL must be >= 0, got %v", b.cfg.DLQTTL)
+	}
+	if b.cfg.DLQBackoffBase < 0 {
+		return fmt.Errorf("sluice: DLQBackoffBase must be >= 0, got %v", b.cfg.DLQBackoffBase)
+	}
+	if b.cfg.DLQMaxAttempts < 0 {
+		return fmt.Errorf("sluice: DLQMaxAttempts must be >= 0, got %d", b.cfg.DLQMaxAttempts)
+	}
 	return nil
 }
 
@@ -466,6 +525,9 @@ func (s *Sluice) applyHydration(ctx context.Context, correlationKey string, hr s
 	if idxErr == nil && len(indexFields) > 0 {
 		if err := s.shield.UpdateIndexes(ctx, correlationKey, indexFields, s.cfg.ActivityWindow); err != nil {
 			s.metrics.RecordRedisOp(s.cfg.Namespace, "updateindexes_hydration", 0, err)
+			s.metrics.RecordIndexUpdateFailed(s.cfg.Namespace, strconv.Itoa(s.shield.BandFor(correlationKey)))
+		} else {
+			_ = s.shield.ClearIndexPending(ctx, correlationKey, "")
 		}
 	}
 }
@@ -647,6 +709,42 @@ func (s *Sluice) HotLoad(ctx context.Context, correlationKey string) error {
 //  4. Standard Volume Trigger: Falls back to depth-based flush if not hot/batched.
 
 func (s *Sluice) Write(ctx context.Context, correlationKey string, payload []byte) error {
+	return s.write(ctx, correlationKey, payload, nil)
+}
+
+// WriteIdempotent ensures exactly-once acceptance into the journal within
+// IdempotencyTTL. The guard and journal write are atomic (single Lua script),
+// so a failed write never leaves a guard behind.
+func (s *Sluice) WriteIdempotent(ctx context.Context, correlationKey string, payload []byte, idempotencyKey string) error {
+	if correlationKey == "" || idempotencyKey == "" {
+		return ErrEmptyCorrelationKey
+	}
+	idemKey := fmt.Sprintf("sl:%s:idem:{%d}:%s", s.cfg.Namespace, s.shield.BandFor(correlationKey), idempotencyKey)
+	err := s.write(ctx, correlationKey, payload, &idemArgs{
+		guardKey:   idemKey,
+		guardTTLMs: s.cfg.IdempotencyTTL.Milliseconds(),
+	})
+	if errors.Is(err, shield.ErrDuplicateKey) {
+		return ErrDuplicateIdempotencyKey
+	}
+	return err
+}
+
+// idemArgs holds idempotency guard parameters for the internal write method.
+type idemArgs struct {
+	guardKey   string
+	guardTTLMs int64
+}
+
+// write is the shared core for Write and WriteIdempotent.
+//
+// Features orchestrated here:
+//  1. Content Deduplication: Skips dirty-queue insertion if payload hash matches.
+//  2. Index Maintenance: Updates secondary SET/ZSET indexes via pipeline.
+//  3. Index Repair: Re-indexes on a dedup hit when a prior index update failed (ixp marker).
+//  4. Hot Regime Signaling: Triggers immediate flush if the correlation_key is currently hot.
+//  5. Standard Volume Trigger: Falls back to depth-based flush if not hot/batched.
+func (s *Sluice) write(ctx context.Context, correlationKey string, payload []byte, idem *idemArgs) error {
 	if s.closed.Load() {
 		return ErrLibraryClosed
 	}
@@ -661,108 +759,108 @@ func (s *Sluice) Write(ctx context.Context, correlationKey string, payload []byt
 	}
 
 	t := time.Now()
-
-	// Capture L1 version BEFORE the Redis write.
-	// This guarantees l1Version <= journal_ts. If a subsequent ReadJournal heal
-	// or Phase 2 broadcast arrives with the journal's exact ts, it will safely
-	// update L1 without violating the strict (>) version gating.
 	l1Version := t.UnixMilli()
 
-	var written bool
+	var opts *shield.WriteOpts
+	if idem != nil {
+		opts = &shield.WriteOpts{
+			GuardKey:   idem.guardKey,
+			GuardTTLMs: idem.guardTTLMs,
+		}
+	}
+
+	var result shield.WriteResult
 	var err error
 
-	// 1. Execute the Redis write (with optional xxHash64 deduplication)
 	if s.cfg.ContentDedup {
 		hash := fmt.Sprintf("%d", xxhash.Sum64(payload))
-		written, err = s.shield.WriteDedup(ctx, correlationKey, payload, hash)
+		result, err = s.shield.WriteDedup(ctx, correlationKey, payload, hash, opts)
 	} else {
-		written = true
-		err = s.shield.Write(ctx, correlationKey, payload)
+		result, err = s.shield.Write(ctx, correlationKey, payload, opts)
 	}
 
 	s.metrics.RecordRedisOp(s.cfg.Namespace, "write", time.Since(t), err)
 
-	// Handle Redis failures via degraded mode or hard error
 	if err != nil {
+		if errors.Is(err, shield.ErrDuplicateKey) {
+			return err
+		}
 		if s.cfg.DegradedModeDirect {
+			if idem != nil {
+				s.metrics.RecordDegradedIdempotentWrite(s.cfg.Namespace)
+			}
 			return s.degradedWrite(ctx, correlationKey, payload, err)
 		}
 		return fmt.Errorf("%w: %v", ErrRedisUnavailable, err)
 	}
 
-	// Only proceed with indexing and signaling if the record was actually
-	// added to the dirty set (i.e., not short-circuited by deduplication).
-	if written {
-		s.metrics.RecordWrite(s.cfg.Namespace)
+	band := s.shield.BandFor(correlationKey)
+	bandStr := strconv.Itoa(band)
 
-		// ── L1 Write-Through (Sub-microsecond same-pod consistency) ─────
-		if s.local != nil {
-			applied := s.local.Put(correlationKey, payload, l1Version)
-			slog.Debug("WRITE-THROUGH", "crn", correlationKey, "version", l1Version, "applied", applied)
-		}
-		// 2. Index maintenance via pipeline (best-effort, Valkey-safe)
-		if s.cfg.IndexContract != nil {
-			indexes, idxErr := s.cfg.IndexContract(correlationKey, payload)
-			if idxErr == nil && len(indexes) > 0 {
-				_ = s.shield.UpdateIndexes(ctx, correlationKey, indexes, s.cfg.ActivityWindow)
-			}
-		}
+	if result.Status == shield.WriteCodeIndexPend && s.cfg.IndexContract != nil {
+		s.repairIndex(ctx, correlationKey, payload, result.Seq, bandStr)
+	}
 
-		// 3. Volume signaling (Hot regime vs Standard depth check)
-		band := s.shield.BandFor(correlationKey)
-		signaled := false
-
-		if s.cfg.HotAwareFlush {
-			isHot, hotErr := s.shield.IsHot(ctx, correlationKey)
-			if hotErr == nil && isHot {
-				// Hot correlation_key: signal immediate flush for sub-ms Read() consistency
-				s.engine.SignalVolume(band)
-				signaled = true
-			}
-		}
-
-		// Standard depth-based volume trigger
-		// (skipped if batched writes are enabled, or if hot regime already signaled)
-		if !signaled && !s.cfg.BatchedWrites {
-			if depth, depthErr := s.shield.DirtyQueueDepth(ctx, band); depthErr == nil {
-				if int(depth) >= s.cfg.MaxBatchSize {
-					s.engine.SignalVolume(band)
-				}
-			}
-		}
+	if result.Written {
+		s.afterWrite(ctx, correlationKey, payload, l1Version, band, bandStr)
 	}
 
 	return nil
 }
 
-// WriteIdempotent ensures exactly-once delivery using SETNX EX.
-func (s *Sluice) WriteIdempotent(ctx context.Context, correlationKey string, payload []byte, idempotencyKey string) error {
-	if s.closed.Load() {
-		return ErrLibraryClosed
+// repairIndex re-indexes a key whose prior index update failed (ixp marker present).
+func (s *Sluice) repairIndex(ctx context.Context, correlationKey string, payload []byte, seq, bandStr string) {
+	curSeq, seqErr := s.shield.GetSeq(ctx, correlationKey)
+	if seqErr != nil || curSeq != seq {
+		return
 	}
-	if s.writeContract == nil {
-		return ErrMissingWriteContract
+	indexes, idxErr := s.cfg.IndexContract(correlationKey, payload)
+	if idxErr != nil || len(indexes) == 0 {
+		return
 	}
-	if s.sk == nil {
-		return ErrMissingSink
+	if ixErr := s.shield.UpdateIndexes(ctx, correlationKey, indexes, s.cfg.ActivityWindow); ixErr == nil {
+		_ = s.shield.ClearIndexPending(ctx, correlationKey, seq)
+	} else {
+		s.metrics.RecordIndexUpdateFailed(s.cfg.Namespace, bandStr)
+	}
+}
+
+// afterWrite handles post-write side effects: metrics, L1 write-through,
+// indexing, and flush signaling.
+func (s *Sluice) afterWrite(ctx context.Context, correlationKey string, payload []byte, l1Version int64, band int, bandStr string) {
+	s.metrics.RecordWrite(s.cfg.Namespace)
+
+	if s.local != nil {
+		applied := s.local.Put(correlationKey, payload, l1Version)
+		slog.Debug("WRITE-THROUGH", "crn", correlationKey, "version", l1Version, "applied", applied)
 	}
 
-	if correlationKey == "" || idempotencyKey == "" {
-		return ErrEmptyCorrelationKey
+	if s.cfg.IndexContract != nil {
+		indexes, idxErr := s.cfg.IndexContract(correlationKey, payload)
+		if idxErr == nil && len(indexes) > 0 {
+			if ixErr := s.shield.UpdateIndexes(ctx, correlationKey, indexes, s.cfg.ActivityWindow); ixErr != nil {
+				s.metrics.RecordIndexUpdateFailed(s.cfg.Namespace, bandStr)
+			} else {
+				_ = s.shield.ClearIndexPending(ctx, correlationKey, "")
+			}
+		}
 	}
 
-	// Idempotency key shares the {band} hash tag for Cluster Mode safety
-	idemKey := fmt.Sprintf("sl:%s:idem:{%d}:%s", s.cfg.Namespace, s.shield.BandFor(correlationKey), idempotencyKey)
-
-	ok, err := s.shield.SetNX(ctx, idemKey, "1", s.cfg.IdempotencyTTL)
-	if err != nil {
-		return err
+	signaled := false
+	if s.cfg.HotAwareFlush {
+		isHot, hotErr := s.shield.IsHot(ctx, correlationKey)
+		if hotErr == nil && isHot {
+			s.engine.SignalVolume(band)
+			signaled = true
+		}
 	}
-	if !ok {
-		return ErrDuplicateIdempotencyKey
+	if !signaled && !s.cfg.BatchedWrites {
+		if depth, depthErr := s.shield.DirtyQueueDepth(ctx, band); depthErr == nil {
+			if int(depth) >= s.cfg.MaxBatchSize {
+				s.engine.SignalVolume(band)
+			}
+		}
 	}
-
-	return s.Write(ctx, correlationKey, payload)
 }
 
 // Query performs compound queries safely across bands using in-process SET intersection.
@@ -796,14 +894,23 @@ func (s *Sluice) Query(ctx context.Context, q Query) ([]QueryResult, error) {
 	return results, nil
 }
 
-// DrainAndClose flushes all remaining dirty keys, stops band goroutines,
-// and releases Redis and sink connections. Call exactly once during shutdown.
-func (s *Sluice) DrainAndClose(ctx context.Context) error {
+// DrainAndCloseWithResult flushes all remaining dirty keys, stops band
+// goroutines, and releases Redis and sink connections. Returns a DrainResult
+// describing the outcome. When the drain is incomplete (RecordsAbandoned > 0),
+// the returned error wraps ErrIncompleteDrain and can be inspected via
+// errors.As into a *DrainError.
+//
+// The first call performs the actual drain. A second call returns a zero
+// DrainResult and nil error because the CAS on closed fails early.
+//
+// The sink's Close receives a fresh 5-second grace context regardless of the
+// caller's ctx, so expired deadlines do not leak connections.
+func (s *Sluice) DrainAndCloseWithResult(ctx context.Context) (DrainResult, error) {
 	if s.broadcastSub != nil {
 		s.broadcastSub.Stop()
 	}
 	if !s.closed.CompareAndSwap(false, true) {
-		return nil
+		return DrainResult{}, nil
 	}
 	if s.dlqCancel != nil {
 		s.dlqCancel()
@@ -818,21 +925,47 @@ func (s *Sluice) DrainAndClose(ctx context.Context) error {
 		<-s.sweepDone
 	}
 
+	var dr DrainResult
 	if s.engine != nil {
 		if s.cfg.BatchedWrites {
 			s.shield.StopBatcher()
 		}
-		s.engine.DrainAndStop()
+		er := s.engine.DrainAndStop(ctx)
+		dr = DrainResult{
+			RecordsFlushed:      er.RecordsFlushed,
+			RecordsDeadLettered: er.RecordsDeadLettered,
+			RecordsAbandoned:    er.RecordsAbandoned,
+			FinalError:          er.FinalError,
+		}
 	}
 
 	if err := s.shield.Close(); err != nil {
-		return fmt.Errorf("sluice: redis close: %w", err)
+		return dr, fmt.Errorf("sluice: redis close: %w", err)
 	}
 
 	if s.sk != nil {
-		return s.sk.Close(ctx)
+		graceCtx, graceCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer graceCancel()
+		if err := s.sk.Close(graceCtx); err != nil {
+			return dr, err
+		}
 	}
-	return nil
+
+	if dr.RecordsAbandoned > 0 {
+		return dr, &DrainError{Result: dr}
+	}
+	return dr, nil
+}
+
+// DrainAndClose flushes all remaining dirty keys, stops band goroutines,
+// and releases Redis and sink connections. Call exactly once during shutdown.
+//
+// When the drain is incomplete the returned error wraps ErrIncompleteDrain;
+// use errors.As to a *DrainError to inspect the DrainResult. A second call
+// returns nil because the instance is already closed.
+func (s *Sluice) DrainAndClose(ctx context.Context) error {
+	_, err := s.DrainAndCloseWithResult(ctx)
+	return err
 }
 
 // ── DLQ Processing ──────────────────────────────────────────────────────────
@@ -894,11 +1027,22 @@ func (s *Sluice) ProcessDLQ(ctx context.Context, strategy DLQStrategy, opts ...D
 		}, nil
 	}
 
+	var lockTTL time.Duration
+	if s.cfg.DLQLock {
+		lockTTL = s.cfg.DLQProcessInterval
+		if lockTTL <= 0 {
+			lockTTL = 30 * time.Second
+		}
+	}
 	proc := dlq.NewProcessor(s.shield, s.sk, wrappedContract, s.metrics, dlq.Config{
-		Strategy:     dlq.Strategy(strategy),
-		MaxBatchSize: o.maxBatchSize,
-		KeyMutator:   o.keyMutator,
-		Logger:       o.logger,
+		Strategy:       dlq.Strategy(strategy),
+		MaxBatchSize:   o.maxBatchSize,
+		KeyMutator:     o.keyMutator,
+		Logger:         o.logger,
+		LockTTL:        lockTTL,
+		BackoffBase:    s.cfg.DLQBackoffBase,
+		BackoffMax:     s.cfg.DLQBackoffMax,
+		MaxDLQAttempts: s.cfg.DLQMaxAttempts,
 	})
 
 	result, err := proc.Process(ctx)
@@ -909,6 +1053,7 @@ func (s *Sluice) ProcessDLQ(ctx context.Context, strategy DLQStrategy, opts ...D
 		Processed: result.Processed,
 		Succeeded: result.Succeeded,
 		Failed:    result.Failed,
+		Parked:    result.Parked,
 	}, nil
 }
 
@@ -935,7 +1080,9 @@ func (s *Sluice) startDLQProcessor() {
 				if s.closed.Load() {
 					return
 				}
-				result, err := s.ProcessDLQ(ctx, s.cfg.DLQProcessStrategy)
+				runCtx, runCancel := context.WithTimeout(ctx, interval)
+				result, err := s.ProcessDLQ(runCtx, s.cfg.DLQProcessStrategy)
+				runCancel()
 				if err != nil {
 					slog.Warn("sluice: DLQ auto-process failed",
 						"namespace", s.cfg.Namespace,

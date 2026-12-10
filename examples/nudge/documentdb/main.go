@@ -108,6 +108,8 @@ func (m *logMetrics) RecordRedisOp(ns, op string, d time.Duration, err error) {
 func (m *logMetrics) RecordFlush(ns, band string, batch int, d time.Duration, err error) {
 	m.log.Info("flush", "ns", ns, "band", band, "batch", batch, "ms", d.Milliseconds(), "err", err)
 }
+func (m *logMetrics) RecordFlushTimeout(_ string, _ string, _ int, _ time.Duration) {}
+func (m *logMetrics) RecordFlushLockSkip(_ string, _ string)                        {}
 func (m *logMetrics) RecordDirtyQueueDepth(ns, band string, depth int) {
 	if depth > 100 {
 		m.log.Warn("dirty queue depth", "ns", ns, "band", band, "depth", depth)
@@ -122,6 +124,7 @@ func (m *logMetrics) RecordDeadLetter(ns, band string, count int) {
 func (m *logMetrics) RecordDLQProcess(ns, strategy string, processed, succeeded, failed int) {
 	m.log.Info("dlq-process", "ns", ns, "strategy", strategy, "processed", processed, "succeeded", succeeded, "failed", failed)
 }
+func (m *logMetrics) RecordDLQParked(_ string, _, _ int) {}
 
 func (m *logMetrics) RecordLocalCacheHit(namespace string) {
 	m.log.Info("record-local-cache-hit", "ns", namespace)
@@ -312,3 +315,9 @@ func getEnv(key, def string) string {
 func (m *logMetrics) RecordUnflushedExpiry(ns, band string, count int) {
 	m.log.Error("unflushed payload lost", "ns", ns, "band", band, "count", count)
 }
+func (m *logMetrics) RecordTransientRetry(ns, band string, count int) {
+	m.log.Warn("transient retry", "ns", ns, "band", band, "count", count)
+}
+func (m *logMetrics) RecordOldestDirtyAge(ns, band string, age time.Duration) {}
+func (m *logMetrics) RecordIndexUpdateFailed(ns, band string)                 {}
+func (m *logMetrics) RecordDegradedIdempotentWrite(ns string)                 {}

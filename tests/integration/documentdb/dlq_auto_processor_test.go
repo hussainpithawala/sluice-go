@@ -215,6 +215,7 @@ func (c *dlqProcessCounter) RecordDLQProcess(_, _ string, processed, _, _ int) {
 	defer c.mu.Unlock()
 	c.processed += processed
 }
+func (c *dlqProcessCounter) RecordDLQParked(string, int, int) {}
 
 func (c *dlqProcessCounter) total() int {
 	c.mu.Lock()
@@ -226,6 +227,8 @@ func (c *dlqProcessCounter) RecordWrite(string)                                 
 func (c *dlqProcessCounter) RecordDegradedWrite(string, error)                        {}
 func (c *dlqProcessCounter) RecordRedisOp(string, string, time.Duration, error)       {}
 func (c *dlqProcessCounter) RecordFlush(string, string, int, time.Duration, error)    {}
+func (c *dlqProcessCounter) RecordFlushTimeout(string, string, int, time.Duration)    {}
+func (c *dlqProcessCounter) RecordFlushLockSkip(string, string)                       {}
 func (c *dlqProcessCounter) RecordDirtyQueueDepth(string, string, int)                {}
 func (c *dlqProcessCounter) RecordContractError(string, string, error)                {}
 func (c *dlqProcessCounter) RecordDeadLetter(string, string, int)                     {}
@@ -237,6 +240,10 @@ func (c *dlqProcessCounter) RecordLocalCacheHit(_ string)                       
 func (c *dlqProcessCounter) RecordLocalCacheMiss(_ string, _ localjournal.MissReason) {}
 func (c *dlqProcessCounter) RecordLocalSetSize(_ string, _ int)                       {}
 func (c *dlqProcessCounter) RecordBroadcastLag(_ string, _ time.Duration)             {}
+func (c *dlqProcessCounter) RecordTransientRetry(string, string, int)                 {}
+func (c *dlqProcessCounter) RecordOldestDirtyAge(string, string, time.Duration)       {}
+func (c *dlqProcessCounter) RecordIndexUpdateFailed(string, string)                   {}
+func (c *dlqProcessCounter) RecordDegradedIdempotentWrite(string)                     {}
 
 // TestDLQAutoProcess_ContinuesAfterProcessingError verifies that the
 // auto-processor doesn't stop if an individual DLQ processing cycle fails.

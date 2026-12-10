@@ -35,16 +35,23 @@ type Recorder struct {
 	namespace string
 
 	// Write path
-	writeTotal         *prometheus.CounterVec
-	degradedWriteTotal *prometheus.CounterVec
-	redisOpDuration    *prometheus.HistogramVec
-	flushDuration      *prometheus.HistogramVec
-	flushBatchSize     *prometheus.HistogramVec
-	dirtyQueueDepth    *prometheus.GaugeVec
-	contractErrorTotal *prometheus.CounterVec
-	deadLetterTotal    *prometheus.CounterVec
-	dlqProcessTotal    *prometheus.CounterVec
-	unflushedLossTotal *prometheus.CounterVec
+	writeTotal                   *prometheus.CounterVec
+	degradedWriteTotal           *prometheus.CounterVec
+	redisOpDuration              *prometheus.HistogramVec
+	flushDuration                *prometheus.HistogramVec
+	flushBatchSize               *prometheus.HistogramVec
+	flushTimeoutTotal            *prometheus.CounterVec
+	flushLockSkipTotal           *prometheus.CounterVec
+	dirtyQueueDepth              *prometheus.GaugeVec
+	contractErrorTotal           *prometheus.CounterVec
+	deadLetterTotal              *prometheus.CounterVec
+	dlqProcessTotal              *prometheus.CounterVec
+	dlqParkedTotal               *prometheus.CounterVec
+	unflushedLossTotal           *prometheus.CounterVec
+	transientRetryTotal          *prometheus.CounterVec
+	oldestDirtyAge               *prometheus.GaugeVec
+	indexUpdateFailedTotal       *prometheus.CounterVec
+	degradedIdempotentWriteTotal *prometheus.CounterVec
 
 	// Hot/cold regime
 	warmupDuration *prometheus.HistogramVec
@@ -114,6 +121,20 @@ func NewRecorderWithRegistry(namespace string, reg prometheus.Registerer) *Recor
 			Buckets:   []float64{1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000},
 		}, []string{labelBand}),
 
+		flushTimeoutTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Subsystem: namespace,
+			Name:      "flush_timeout_total",
+			Help:      "Total number of flush operations that exceeded the context deadline.",
+		}, []string{labelBand}),
+
+		flushLockSkipTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Subsystem: namespace,
+			Name:      "flush_lock_skip_total",
+			Help:      "Total number of flush cycles skipped because another pod held the band lock.",
+		}, []string{labelBand}),
+
 		dirtyQueueDepth: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: metricNamespace,
 			Subsystem: namespace,
@@ -142,12 +163,47 @@ func NewRecorderWithRegistry(namespace string, reg prometheus.Registerer) *Recor
 			Help:      "Total number of DLQ records processed.",
 		}, []string{"strategy", "outcome"}),
 
+		dlqParkedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Subsystem: namespace,
+			Name:      "dlq_parked_total",
+			Help:      "Total number of DLQ records parked after exceeding max replay attempts.",
+		}, []string{labelBand}),
+
 		unflushedLossTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: metricNamespace,
 			Subsystem: namespace,
 			Name:      "unflushed_expiry_total",
 			Help:      "Dirty keys whose payload was gone before it could be flushed. Data loss; must stay 0.",
 		}, []string{labelBand}),
+
+		transientRetryTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Subsystem: namespace,
+			Name:      "transient_retry_total",
+			Help:      "Total number of keys left in dirty set for retry due to transient sink errors.",
+		}, []string{labelBand}),
+
+		oldestDirtyAge: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: metricNamespace,
+			Subsystem: namespace,
+			Name:      "oldest_dirty_age_seconds",
+			Help:      "Age of the oldest entry in each band's dirty set. Monitors stuck-record buildup.",
+		}, []string{labelBand}),
+
+		indexUpdateFailedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Subsystem: namespace,
+			Name:      "index_update_failed_total",
+			Help:      "Total number of secondary index updates that failed.",
+		}, []string{labelBand}),
+
+		degradedIdempotentWriteTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Subsystem: namespace,
+			Name:      "degraded_idempotent_write_total",
+			Help:      "Total number of idempotent writes that fell through to degraded mode.",
+		}, nil),
 
 		// Hot/cold regime
 		warmupDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -211,11 +267,18 @@ func NewRecorderWithRegistry(namespace string, reg prometheus.Registerer) *Recor
 		r.redisOpDuration,
 		r.flushDuration,
 		r.flushBatchSize,
+		r.flushTimeoutTotal,
+		r.flushLockSkipTotal,
 		r.dirtyQueueDepth,
 		r.contractErrorTotal,
 		r.deadLetterTotal,
 		r.dlqProcessTotal,
+		r.dlqParkedTotal,
 		r.unflushedLossTotal,
+		r.transientRetryTotal,
+		r.oldestDirtyAge,
+		r.indexUpdateFailedTotal,
+		r.degradedIdempotentWriteTotal,
 		r.warmupDuration,
 		r.readDuration,
 		r.hotSetSize,
@@ -259,6 +322,14 @@ func (r *Recorder) RecordFlush(_ string, bandStr string, batchSize int, duration
 	r.flushBatchSize.WithLabelValues(bandStr).Observe(float64(batchSize))
 }
 
+func (r *Recorder) RecordFlushTimeout(_ string, bandStr string, _ int, _ time.Duration) {
+	r.flushTimeoutTotal.WithLabelValues(bandStr).Inc()
+}
+
+func (r *Recorder) RecordFlushLockSkip(_ string, bandStr string) {
+	r.flushLockSkipTotal.WithLabelValues(bandStr).Inc()
+}
+
 func (r *Recorder) RecordDirtyQueueDepth(_ string, bandStr string, depth int) {
 	r.dirtyQueueDepth.WithLabelValues(bandStr).Set(float64(depth))
 }
@@ -277,8 +348,28 @@ func (r *Recorder) RecordDLQProcess(_ string, strategy string, processed, succee
 	r.dlqProcessTotal.WithLabelValues(strategy, "failed").Add(float64(failed))
 }
 
+func (r *Recorder) RecordDLQParked(_ string, band, count int) {
+	r.dlqParkedTotal.WithLabelValues(strconv.Itoa(band)).Add(float64(count))
+}
+
 func (r *Recorder) RecordUnflushedExpiry(_ string, bandStr string, count int) {
 	r.unflushedLossTotal.WithLabelValues(bandStr).Add(float64(count))
+}
+
+func (r *Recorder) RecordTransientRetry(_ string, bandStr string, count int) {
+	r.transientRetryTotal.WithLabelValues(bandStr).Add(float64(count))
+}
+
+func (r *Recorder) RecordOldestDirtyAge(_ string, bandStr string, age time.Duration) {
+	r.oldestDirtyAge.WithLabelValues(bandStr).Set(age.Seconds())
+}
+
+func (r *Recorder) RecordIndexUpdateFailed(_ string, bandStr string) {
+	r.indexUpdateFailedTotal.WithLabelValues(bandStr).Inc()
+}
+
+func (r *Recorder) RecordDegradedIdempotentWrite(_ string) {
+	r.degradedIdempotentWriteTotal.WithLabelValues().Inc()
 }
 
 // ── Hot/cold regime ─────────────────────────────────────────────────────────
@@ -341,11 +432,18 @@ func (r *Recorder) Unregister(reg prometheus.Registerer) {
 	reg.Unregister(r.redisOpDuration)
 	reg.Unregister(r.flushDuration)
 	reg.Unregister(r.flushBatchSize)
+	reg.Unregister(r.flushTimeoutTotal)
+	reg.Unregister(r.flushLockSkipTotal)
 	reg.Unregister(r.dirtyQueueDepth)
 	reg.Unregister(r.contractErrorTotal)
 	reg.Unregister(r.deadLetterTotal)
 	reg.Unregister(r.dlqProcessTotal)
+	reg.Unregister(r.dlqParkedTotal)
 	reg.Unregister(r.unflushedLossTotal)
+	reg.Unregister(r.transientRetryTotal)
+	reg.Unregister(r.oldestDirtyAge)
+	reg.Unregister(r.indexUpdateFailedTotal)
+	reg.Unregister(r.degradedIdempotentWriteTotal)
 	reg.Unregister(r.warmupDuration)
 	reg.Unregister(r.readDuration)
 	reg.Unregister(r.hotSetSize)

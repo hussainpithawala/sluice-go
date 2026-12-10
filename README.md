@@ -117,8 +117,28 @@ full pod, a reader-only gateway, a bulk pre-warmer or a write-only ingester. See
 ## Install
 
 ```bash
-go get github.com/hussainpithawala/sluice-go@v1.1.0
+go get github.com/hussainpithawala/sluice-go@v1.1.1
 ```
+
+### Upgrading to 1.1.1
+
+1.1.1 is a correctness and resilience release. It fixes eight production issues found during load
+testing (livelock, data loss on retry cap, DLQ park deletion, shutdown drain bypass, aligned flush
+ticks, expired flush context, DLQ parking without backoff, shared adaptive batch stuck at minimum)
+and adds new DLQ and flush-engine features.
+
+| Change | What to do |
+|---|---|
+| `WithDLQAutoProcess` no longer tight-loops when all records fail on replay | No action; the fix is automatic |
+| Contract errors during DLQ replay are now terminal (removed from DLQ) | If your contract intentionally returns errors to defer records, switch to returning a payload that the sink can handle instead |
+| DLQ per-key log lines replaced with one aggregated line per batch | Update log-parsing rules if you scrape per-key `dlq: upsert failed for key` messages |
+| New `WithDLQLock(bool)`, `WithDLQTTL(d)`, `WithDLQBackoff(base, max)`, `WithDLQMaxAttempts(n)` | Opt-in; no action required unless you want the features |
+| `WithDLQMaxAttempts(n)` now works without `WithDLQBackoff` | If you relied on `MaxDLQAttempts` only taking effect with backoff enabled, note that it now parks keys standalone |
+| Shared adaptive batch key (`sl:{ns}:adaptive_batch`) now has a 10-minute TTL | Old keys with no TTL will persist until manually deleted or naturally overwritten; no action needed for new deployments |
+| `shield.New()` takes a 6th parameter (`dlqTTL`) | Only affects direct `shield.New()` callers outside the builder (pass `0` for the default) |
+| `MetricsRecorder` gains `RecordFlushTimeout`, `RecordFlushLockSkip`, `RecordTransientRetry`, `RecordOldestDirtyAge`, `RecordDLQParked` | Add no-op stubs if you implement the interface yourself |
+| `DLQResult` gains a `Parked` field | If you inspect the result, parked keys are now counted separately from `Succeeded` |
+| Parked DLQ payloads are now `PERSIST`-ed (no TTL) | Parked records survive indefinitely for inspection; clean up via `DrainParked` |
 
 ### Upgrading to 1.1.0
 
@@ -130,6 +150,7 @@ go get github.com/hussainpithawala/sluice-go@v1.1.0
 | `DocDBBulkReadModel.Options` is now `*options.FindOptionsBuilder` | Build it with `options.Find().SetSort(...).SetLimit(...)` |
 | `docdb.Sink.Client()` returns a v2 `*mongo.Client` | Pass a v2 client to `NewSourceWithClient` if you build one yourself |
 | `go.mod` requires Go 1.26 | Upgrade your toolchain |
+| `MetricsRecorder` gains `RecordFlushTimeout` and `RecordFlushLockSkip` | Add no-op stubs if you implement the interface yourself |
 
 `WriteModel.Many` is new and defaults to `false`, so existing contracts behave exactly as before. See
 [Multi-document writes](#multi-document-writes). Coming from 1.0.7 or earlier, also read the
@@ -267,13 +288,44 @@ Keys are committed only after the sink confirms the batch, and the engine handle
 A commit is conditional: it removes a dirty entry only if the key's sequence is unchanged. A newer
 write that lands mid-flush therefore stays dirty and goes out in the next batch.
 
+### Burst-load resilience
+
+Under default settings, the flush context timeout is `4 × FlushWindow`. When a burst pushes a band's
+dirty set well above `MaxBatchSize`, every pod drains and flushes the same records concurrently. If
+the combined write pressure causes the flush to exceed the fixed timeout, nothing is committed and the
+same batch retries every cycle — head-of-line blocking until payloads expire.
+
+Three opt-in features address this ([RFP #34](docs/issues/flush-timeout-burst.md)):
+
+| Feature | Builder method | Effect |
+|---|---|---|
+| **Configurable flush timeout** | `WithFlushTimeout(d)` | Replaces the hard-coded `FlushWindow * 4` multiplier with an explicit deadline. Zero preserves the default. |
+| **Per-band flush lock** | `WithFlushLock(true)` | An advisory Redis lock (`SET NX PX`) so only one pod flushes a given band at a time. Others skip the cycle. The lock auto-expires at `FlushTimeout + 5s`, so a crashed pod never blocks others indefinitely. |
+| **Adaptive batch sizing** | `WithAdaptiveBatch(true)` | Adjusts the effective batch size after each flush. On a timeout the size quarters (floor 100); on a fast flush (< 60% of the timeout) it grows 10% (ceiling `MaxBatchSize`). The current size is shared across pods via a Redis key (10-minute TTL) so late-starting pods converge quickly. When `AdaptiveBatch` is off, shrinking on timeout still runs locally but the shared key is neither read nor written. |
+
+When a flush times out, the engine emits a structured `slog.Warn` and fires `RecordFlushTimeout` so
+operators can alert without parsing error strings. When a pod skips a band because another pod holds
+the lock, `RecordFlushLockSkip` is incremented.
+
+All three features default to off and preserve current behaviour when not configured. For production
+deployments under burst-prone traffic, the recommended baseline is:
+
+```go
+sluice.New("ns").
+    WithFlushTimeout(20 * time.Second).
+    WithFlushLock(true).
+    WithAdaptiveBatch(true).
+    // ...
+    Build(ctx)
+```
+
 ### Write-path options
 
 | Option | Effect |
 |---|---|
 | `WithBatchedWrites(size, window)` | Concurrent writers share one Redis pipeline: ⌈N / size⌉ round-trips instead of N. Each `Write` still waits for its own entry and returns that entry's real error. Worth it above ~10K writes/sec with many writers. |
 | `WithContentDedup(true)` | xxHash64 fingerprint per payload. An unchanged payload skips the dirty queue, indexes and flush, and the store never sees a write it already has. |
-| `WriteIdempotent(ctx, key, payload, msgID)` | `SETNX` guard against upstream redelivery. Returns `ErrDuplicateIdempotencyKey` on a repeat; the guard is kept for `IdempotencyTTL` (default 4h). |
+| `WriteIdempotent(ctx, key, payload, msgID)` | Atomic guard against upstream redelivery. The guard and journal write execute in a single Lua script, so a failed write never leaves an orphaned guard. Returns `ErrDuplicateIdempotencyKey` on a repeat; the guard is kept for `IdempotencyTTL` (default 4h). |
 
 ### Multi-document writes
 
@@ -480,8 +532,9 @@ a live-state lookup, not a replacement for querying your datastore.
 
 Records that fail non-retryably are moved to a per-band DLQ instead of being retried forever or dropped.
 Examples include a `WriteContract` error, a unique-index collision, a schema violation, or a payload
-missing at flush time. Their payloads are kept for 7 days. Each sink isolates a permanent failure to
-the offending rows, so one poison record never stalls its band; the rest of the batch commits.
+missing at flush time. Their payloads are kept for `DLQTTL` (default 7 days, configurable via
+`WithDLQTTL`). Each sink isolates a permanent failure to the offending rows, so one poison record
+never stalls its band; the rest of the batch commits.
 
 | Dead-letter reason | Cause |
 |---|---|
@@ -512,6 +565,36 @@ while a healing flag is set.
 [`examples/asynq_dlq`](examples/asynq_dlq) schedules it across replicas with
 [Asynq](https://github.com/hibiken/asynq).
 
+### DLQ resilience
+
+When `WithDLQAutoProcess` is enabled and every record in a batch fails on replay, the processor
+exits the loop for that band and waits for the next tick instead of re-draining the same batch in a
+tight loop. Each auto-processor tick runs under a context deadline equal to the DLQ interval, so a
+slow or stuck run cannot block subsequent ticks. Contract errors during replay are treated as
+terminal: the payload hasn't changed, so the contract will fail identically every time. These keys
+are removed from the DLQ immediately.
+
+Four opt-in features provide further control:
+
+| Feature | Builder method | Effect |
+|---|---|---|
+| **Configurable payload TTL** | `WithDLQTTL(d)` | How long dead-letter payload hashes are kept. Zero retains the 7-day default. |
+| **Single-runner lock** | `WithDLQLock(true)` | A per-band `SET NX PX` advisory lock so only one replica processes a given band's DLQ per tick. The lock auto-expires after the DLQ interval, so a crashed replica does not block others. Other replicas skip the band and try again on the next tick. |
+| **Exponential backoff** | `WithDLQBackoff(base, max)` | After a key fails replay, its DLQ ZSET score is pushed to `now + base * 2^(attempt-1)` (capped at `max`, default 1h). `DrainDLQ` only fetches keys with score <= now, so deferred keys are skipped until their backoff elapses. Attempt counts are persisted in the payload hash. |
+| **Attempt cap** | `WithDLQMaxAttempts(n)` | Keys exceeding `n` replay attempts are parked (moved to a dedicated parked set, payloads `PERSIST`-ed) with a WARN log. Works with or without `WithDLQBackoff`. Zero means unlimited. |
+
+For production deployments with auto-processing, the recommended baseline is:
+
+```go
+sluice.New("ns").
+    WithDLQAutoProcess(2*time.Minute, sluice.DLQUpsert).
+    WithDLQLock(true).
+    WithDLQBackoff(5*time.Second, 30*time.Minute).
+    WithDLQMaxAttempts(10).
+    // ...
+    Build(ctx)
+```
+
 ---
 
 ## Durability model
@@ -530,6 +613,8 @@ loud failure to a quiet drop:
 | **Losses are loud** | A dirty key whose payload is gone at flush time gets `ErrPayloadMissing` (via `OnFlush`), an error log, a `RecordUnflushedExpiry` count and a DLQ entry. **Any non-zero count should page.** |
 | **Degraded mode preserves order** | If Redis fails, `WithDegradedModeDirect` (default on) writes straight to the store *only* when no older version of the key is pending in Redis. Otherwise, including when Redis is unreachable, `Write` returns `ErrDegradedWriteUnsafe`. Retry it; don't ack it. |
 | **Survives script-cache loss** | Every Lua call site reloads and retries once on `NOSCRIPT`, which covers a Redis restart, failover or `SCRIPT FLUSH`. |
+| **Idempotency guard is atomic** | `WriteIdempotent` sets the guard as the last command in the same Lua script that writes the journal. A script failure before that point leaves no guard, so retries are never silently blocked. |
+| **Index repair on dedup hit** | When `IndexContract` is set and `ContentDedup` is on, a dedup hit checks for a pending-index marker (`ixp`). If present, the caller re-indexes and clears the marker, healing the gap left by a prior index failure. `Query` results are eventually consistent with the journal. |
 
 **Run the journal on durable Redis.** Use `maxmemory-policy noeviction` (eviction would drop
 unflushed state) plus AOF and replicas, or MemoryDB. ElastiCache alone does not persist unflushed
@@ -573,7 +658,7 @@ Each adapter uses the journal to remove the bottleneck specific to its store:
 | Store | Sink | Source | Bottleneck removed |
 |---|---|---|---|
 | DocumentDB / MongoDB | `sink/docdb`: unordered `BulkWrite` (`UpdateOne`, or `UpdateMany` with `Many`) | `source/docdb`: `FindOne`; `Find` for bulk | Per-write index I/O on a single primary; connection caps |
-| DynamoDB | `sink/dynamodb`: `BatchWriteItem`, with `UnprocessedItems` mapped back to their keys and retried | `source/dynamodb`: `GetItem` with `ConsistentRead: true`; `Query` for bulk | WCU spend: bursts flatten to a low, steady provisioned baseline; secondary lookups use Redis indexes instead of GSIs; idempotency uses `SETNX` instead of `TransactWriteItems` |
+| DynamoDB | `sink/dynamodb`: `BatchWriteItem`, with `UnprocessedItems` mapped back to their keys and retried | `source/dynamodb`: `GetItem` with `ConsistentRead: true`; `Query` for bulk | WCU spend: bursts flatten to a low, steady provisioned baseline; secondary lookups use Redis indexes instead of GSIs; idempotency uses an atomic Redis guard instead of `TransactWriteItems` |
 | PostgreSQL | `sink/postgres`: multi-row `INSERT … ON CONFLICT DO UPDATE` (or `DO NOTHING` via `Config.OnConflict`); raw parameterised `UPDATE` with `Many` | `source/postgres`: parameterised query + `Projector`, which supports joins and aggregations | Connection saturation, per-row transaction overhead, WAL/MVCC churn from repeated updates |
 
 How each bundled sink classifies failures:
@@ -662,7 +747,7 @@ them again. The namespace must be a valid Prometheus identifier. Metrics are nam
 | Area | Metrics |
 |---|---|
 | Write path | `write_total`, `degraded_write_total{error}`, `redis_op_duration_seconds{op,error}` |
-| Flush engine | `flush_duration_seconds{band,error}`, `flush_batch_size{band}`, `dirty_queue_depth{band}` |
+| Flush engine | `flush_duration_seconds{band,error}`, `flush_batch_size{band}`, `dirty_queue_depth{band}`, `flush_timeout_total{band}`, `flush_lock_skip_total{band}` |
 | Read path | `read_duration_seconds{is_hot,error}`, `warmup_duration_seconds{error}`, `hot_set_size` |
 | L1 / broadcast | `local_cache_hit_total`, `local_cache_miss_total{reason}`, `local_set_size`, `broadcast_lag_seconds` |
 | Failures | `contract_error_total{correlation_key}`, `dead_letter_total{band}`, `dlq_process_total{strategy,outcome}` |
@@ -672,6 +757,8 @@ Signals worth watching:
 - A falling `is_hot="true"` share of reads means sessions age out before their traffic ends, so raise `ActivityWindow`.
 - The L1 hit ratio tells you how to size `MaxEntries` and `LocalTTL`.
 - `op="degraded_refused"` counts writes refused to preserve ordering.
+- A non-zero `flush_timeout_total` means flushes exceed their deadline. Enable `WithAdaptiveBatch(true)` or lower `MaxBatchSize`.
+- A sustained high `flush_lock_skip_total` means one pod is slow or stuck on a band. Check sink latency.
 
 **Ready-made assets:**
 - A Grafana dashboard: [`dashboards/sluice-overview.json`](dashboards/sluice-overview.json).
@@ -679,10 +766,10 @@ Signals worth watching:
 - `make docker-up` provisions Prometheus (`:9090`) and Grafana (`:3000`) locally.
 
 For Datadog, CloudWatch or anything else, implement `MetricsRecorder` yourself. Its methods are
-`RecordWrite`, `RecordDegradedWrite`, `RecordRedisOp`, `RecordFlush`, `RecordDirtyQueueDepth`,
-`RecordContractError`, `RecordDeadLetter`, `RecordDLQProcess`, `RecordUnflushedExpiry`,
-`RecordRead`, `RecordWarmUp`, `RecordHotSetSize`, `RecordLocalCacheHit`, `RecordLocalCacheMiss`,
-`RecordLocalSetSize` and `RecordBroadcastLag`. Gauge sampling (`WithHotSetSampleInterval`) starts only with a
+`RecordWrite`, `RecordDegradedWrite`, `RecordRedisOp`, `RecordFlush`, `RecordFlushTimeout`,
+`RecordFlushLockSkip`, `RecordDirtyQueueDepth`, `RecordContractError`, `RecordDeadLetter`,
+`RecordDLQProcess`, `RecordUnflushedExpiry`, `RecordRead`, `RecordWarmUp`, `RecordHotSetSize`,
+`RecordLocalCacheHit`, `RecordLocalCacheMiss`, `RecordLocalSetSize` and `RecordBroadcastLag`. Gauge sampling (`WithHotSetSampleInterval`) starts only with a
 non-noop recorder. More detail is in [`docs/issues/prometheus.md`](docs/issues/prometheus.md).
 
 ---
@@ -698,7 +785,11 @@ non-noop recorder. More detail is in [`docs/issues/prometheus.md`](docs/issues/p
 | **Write path** | | |
 | `WithSink(s)` · `WithWriteContract(fn)` | nil | Both required to start the flush engine |
 | `WithFlushWindow(d)` | `250ms` | Time trigger; bounds datastore lag |
+| `WithFlushTimeout(d)` | `FlushWindow * 4` | Explicit flush context deadline; zero preserves the default multiplier |
 | `WithMaxBatchSize(n)` | `1000` | Keys per bulk write; volume trigger threshold |
+| `WithFlushLock(bool)` | `false` | Per-band Redis advisory lock; prevents multi-pod flush stampede |
+| `WithAdaptiveBatch(bool)` | `false` | Auto-tune batch size: quarter on timeout, grow 10% on fast flush; shared across pods via Redis |
+| `WithMaxRetryAttempts(n)` | unlimited | Dead-letter keys that fail `n` transient retries (`transient_retry_exhausted`) |
 | `WithKeyTTL(d)` | `30s` | Post-flush TTL for cold payloads; backlog trigger threshold |
 | `WithBatchedWrites(size, window)` | off | Pipeline concurrent `Write`s into shared round-trips |
 | `WithContentDedup(bool)` | `false` | Skip unchanged payloads (xxHash64) |
@@ -717,6 +808,10 @@ non-noop recorder. More detail is in [`docs/issues/prometheus.md`](docs/issues/p
 | `WithIndexSweepInterval(d)` | `15s` | Full index sweep cadence; `-1` disables the sweep only |
 | **Operations** | | |
 | `WithDLQAutoProcess(interval, strategy)` | off | Background DLQ processing |
+| `WithDLQTTL(d)` | `7d` | How long dead-letter payload hashes are kept; zero retains the default |
+| `WithDLQLock(bool)` | `false` | Per-band advisory lock; only one replica processes a band's DLQ per tick |
+| `WithDLQBackoff(base, max)` | off | Exponential backoff on failed DLQ replays; `max` defaults to `1h` if zero |
+| `WithDLQMaxAttempts(n)` | unlimited | Park keys exceeding `n` replay attempts; works with or without `WithDLQBackoff` |
 | `WithHotSetSampleInterval(d)` | `30s` | `hot_set_size` sampling (uses SCAN); negative disables it |
 
 ## Errors
@@ -753,7 +848,11 @@ Every per-key and per-band key embeds `{band}` as a cluster hash tag. A namespac
 | `sl:{ns}:idxv:{band}:{key}` | `HASH` | follows payload | A key's current index values |
 | `sl:{ns}:idxreg:{band}` · `sl:{ns}:idxexp:{band}` | `SET` · `ZSET` | — | Index registry and expiry queue |
 | `sl:{ns}:idem:{band}:{idemKey}` | `STRING` | `IdempotencyTTL` | `WriteIdempotent` guard |
-| `sl:{ns}:dlq:{band}` | `ZSET` scored by failure time | none (payloads 7 days) | Dead-letter queue |
+| `sl:{ns}:dlq:{band}` | `ZSET` scored by failure time (or next-retry time with backoff) | none (payloads `DLQTTL`, default 7 days) | Dead-letter queue |
+| `sl:{ns}:dlq_lock:{band}` | `STRING` | DLQ interval | Per-band advisory DLQ lock (opt-in via `WithDLQLock`) |
+| `sl:{ns}:parked:{band}` | `ZSET` scored by park time | none (payloads `PERSIST`-ed) | Parked DLQ keys that exceeded `MaxDLQAttempts` |
+| `sl:{ns}:adaptive_batch` | `STRING` | 10 minutes | Shared adaptive batch size across pods (opt-in via `WithAdaptiveBatch`) |
+| `sl:{ns}:flush_lock:{band}` | `STRING` | `FlushTimeout + 5s` | Per-band advisory flush lock (opt-in via `WithFlushLock`) |
 | `sl:{ns}:bcast` | `STREAM` | `MAXLEN ~ Retention` | L1 cross-pod broadcast |
 
 </details>
@@ -806,7 +905,9 @@ make coverage           # HTML coverage report
 - Design notes for shipped features: [bulk reader](docs/issues/bulkreader.md),
   [local journal](docs/issues/local-journal.md), [Prometheus](docs/issues/prometheus.md),
   [sink silent-loss fixes](docs/issues/sink-silent-loss.md),
-  [MongoDB driver v2](docs/issues/mongo-driver-v2.md), [multi-document writes](docs/issues/update-many-support.md).
+  [MongoDB driver v2](docs/issues/mongo-driver-v2.md), [multi-document writes](docs/issues/update-many-support.md),
+  [flush timeout resilience](docs/issues/flush-timeout-burst.md),
+  [DLQ replay resilience](docs/issues/dlq-replay-resilience.md).
 
 Release history and breaking changes are in [CHANGELOG.md](CHANGELOG.md).
 

@@ -86,7 +86,7 @@ func (s *Sink) BulkWrite(ctx context.Context, models []sink.WriteModel) (*sink.B
 	}
 
 	var preErrors []sink.SinkError
-	var upsertModels []sink.WriteModel
+	upsertModels := make([]sink.WriteModel, 0, len(models))
 	var manyModels []sink.WriteModel
 	var expectedCols []string
 	seenConflictKeys := make(map[string]bool)
@@ -369,6 +369,8 @@ func (s *Sink) Write(ctx context.Context, model sink.WriteModel) error {
 	cols := sortedColumnsFromMap(item)
 	return s.executeBulk(ctx, []sink.WriteModel{model}, cols)
 }
+
+func (s *Sink) ClassifiesErrors() {}
 
 func (s *Sink) Ping(ctx context.Context) error {
 	return s.pool.Ping(ctx)

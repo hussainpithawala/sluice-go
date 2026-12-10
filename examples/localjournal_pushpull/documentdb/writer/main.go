@@ -118,7 +118,9 @@ func (m *logMetrics) RecordRedisOp(ns, op string, d time.Duration, err error) {
 func (m *logMetrics) RecordFlush(ns, band string, b int, d time.Duration, err error) {
 	m.log.Info("flush", "ns", ns, "band", band, "batch", b, "err", err)
 }
-func (m *logMetrics) RecordDirtyQueueDepth(ns, band string, depth int) {}
+func (m *logMetrics) RecordFlushTimeout(_ string, _ string, _ int, _ time.Duration) {}
+func (m *logMetrics) RecordFlushLockSkip(_ string, _ string)                        {}
+func (m *logMetrics) RecordDirtyQueueDepth(ns, band string, depth int)              {}
 func (m *logMetrics) RecordContractError(ns, ck string, err error) {
 	m.log.Error("contract error", "ns", ns, "ck", ck, "err", err)
 }
@@ -126,6 +128,7 @@ func (m *logMetrics) RecordDeadLetter(ns, band string, count int) {
 	m.log.Warn("dead-letter", "ns", ns, "band", band, "count", count)
 }
 func (m *logMetrics) RecordDLQProcess(ns, s string, p, ok, f int)                {}
+func (m *logMetrics) RecordDLQParked(_ string, _, _ int)                         {}
 func (m *logMetrics) RecordWarmUp(ns string, d time.Duration, err error)         {}
 func (m *logMetrics) RecordRead(ns string, d time.Duration, hot bool, err error) {}
 func (m *logMetrics) RecordHotSetSize(ns string, size int)                       {}
@@ -273,3 +276,9 @@ func getEnv(key, def string) string {
 func (m *logMetrics) RecordUnflushedExpiry(ns, band string, count int) {
 	m.log.Error("unflushed payload lost", "ns", ns, "band", band, "count", count)
 }
+func (m *logMetrics) RecordTransientRetry(ns, band string, count int) {
+	m.log.Warn("transient retry", "ns", ns, "band", band, "count", count)
+}
+func (m *logMetrics) RecordOldestDirtyAge(ns, band string, age time.Duration) {}
+func (m *logMetrics) RecordIndexUpdateFailed(ns, band string)                 {}
+func (m *logMetrics) RecordDegradedIdempotentWrite(ns string)                 {}

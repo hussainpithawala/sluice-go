@@ -69,13 +69,17 @@ type Config struct {
 	Namespace          string
 	BandCount          int
 	FlushWindow        time.Duration
+	FlushTimeout       time.Duration // Explicit flush context timeout; zero falls back to FlushWindow*4
 	MaxBatchSize       int
 	KeyTTL             time.Duration // In-flight dirty key TTL
 	ActivityWindow     time.Duration // Hot correlation_key session TTL (default 4h)
 	DegradedModeDirect bool
 	HotAwareFlush      bool          // Extend TTL on successful commit
+	FlushLock          bool          // Acquire a per-band Redis advisory lock before flushing
+	AdaptiveBatch      bool          // Enable adaptive batch sizing based on flush duration
 	ContentDedup       bool          // Enable xxHash64 payload deduplication
 	IdempotencyTTL     time.Duration // TTL for WriteIdempotent keys
+	MaxRetryAttempts   int           // 0 = unlimited retries (default); >0 = dead-letter after N transient failures
 
 	Redis   RedisConfig
 	Metrics MetricsRecorder
@@ -87,6 +91,11 @@ type Config struct {
 	DLQAutoProcess     bool
 	DLQProcessInterval time.Duration
 	DLQProcessStrategy DLQStrategy
+	DLQTTL             time.Duration // 0 = 7 days (default); how long dead-letter payload hashes are kept
+	DLQLock            bool          // acquire a per-band advisory lock so only one replica processes a band's DLQ per tick
+	DLQBackoffBase     time.Duration // base delay for exponential backoff on failed DLQ replays; 0 disables
+	DLQBackoffMax      time.Duration // cap on backoff delay; 0 defaults to 1h
+	DLQMaxAttempts     int           // >0: park keys exceeding this many replay attempts; 0 = unlimited
 
 	// HotSetSampleInterval controls how often the hot set size gauge is
 	// sampled via SCAN (0 → 30s default, negative disables).
@@ -201,6 +210,7 @@ type DLQResult struct {
 	Processed int
 	Succeeded int
 	Failed    int
+	Parked    int
 }
 
 // DLQOption configures the behaviour of ProcessDLQ.
@@ -210,6 +220,18 @@ type dlqOptions struct {
 	maxBatchSize int
 	keyMutator   func(string) string
 	logger       *slog.Logger
+}
+
+// ─── Drain Models ────────────────────────────────────────────────────────────
+
+// DrainResult describes the outcome of a shutdown drain.
+// Flushed + Abandoned + DeadLettered equals the number of dirty records that
+// existed when the drain started (approximate when multiple pods share a band).
+type DrainResult struct {
+	RecordsFlushed      int64 // committed to the sink during the drain
+	RecordsDeadLettered int64 // moved to the DLQ during the drain (permanent failures)
+	RecordsAbandoned    int64 // still dirty in Redis when the drain stopped (recoverable by the next instance)
+	FinalError          error // last flush error, or ctx error on timeout; nil if complete
 }
 
 // ─── Query Models ────────────────────────────────────────────────────────────
