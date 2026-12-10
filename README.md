@@ -122,7 +122,10 @@ go get github.com/hussainpithawala/sluice-go@v1.1.1
 
 ### Upgrading to 1.1.1
 
-1.1.1 fixes a tight-loop DLQ replay bug and adds four new DLQ builder methods:
+1.1.1 is a correctness and resilience release. It fixes eight production issues found during load
+testing (livelock, data loss on retry cap, DLQ park deletion, shutdown drain bypass, aligned flush
+ticks, expired flush context, DLQ parking without backoff, shared adaptive batch stuck at minimum)
+and adds new DLQ and flush-engine features.
 
 | Change | What to do |
 |---|---|
@@ -130,7 +133,12 @@ go get github.com/hussainpithawala/sluice-go@v1.1.1
 | Contract errors during DLQ replay are now terminal (removed from DLQ) | If your contract intentionally returns errors to defer records, switch to returning a payload that the sink can handle instead |
 | DLQ per-key log lines replaced with one aggregated line per batch | Update log-parsing rules if you scrape per-key `dlq: upsert failed for key` messages |
 | New `WithDLQLock(bool)`, `WithDLQTTL(d)`, `WithDLQBackoff(base, max)`, `WithDLQMaxAttempts(n)` | Opt-in; no action required unless you want the features |
+| `WithDLQMaxAttempts(n)` now works without `WithDLQBackoff` | If you relied on `MaxDLQAttempts` only taking effect with backoff enabled, note that it now parks keys standalone |
+| Shared adaptive batch key (`sl:{ns}:adaptive_batch`) now has a 10-minute TTL | Old keys with no TTL will persist until manually deleted or naturally overwritten; no action needed for new deployments |
 | `shield.New()` takes a 6th parameter (`dlqTTL`) | Only affects direct `shield.New()` callers outside the builder (pass `0` for the default) |
+| `MetricsRecorder` gains `RecordFlushTimeout`, `RecordFlushLockSkip`, `RecordTransientRetry`, `RecordOldestDirtyAge`, `RecordDLQParked` | Add no-op stubs if you implement the interface yourself |
+| `DLQResult` gains a `Parked` field | If you inspect the result, parked keys are now counted separately from `Succeeded` |
+| Parked DLQ payloads are now `PERSIST`-ed (no TTL) | Parked records survive indefinitely for inspection; clean up via `DrainParked` |
 
 ### Upgrading to 1.1.0
 
@@ -293,7 +301,7 @@ Three opt-in features address this ([RFP #34](docs/issues/flush-timeout-burst.md
 |---|---|---|
 | **Configurable flush timeout** | `WithFlushTimeout(d)` | Replaces the hard-coded `FlushWindow * 4` multiplier with an explicit deadline. Zero preserves the default. |
 | **Per-band flush lock** | `WithFlushLock(true)` | An advisory Redis lock (`SET NX PX`) so only one pod flushes a given band at a time. Others skip the cycle. The lock auto-expires at `FlushTimeout + 5s`, so a crashed pod never blocks others indefinitely. |
-| **Adaptive batch sizing** | `WithAdaptiveBatch(true)` | Adjusts the effective batch size after each flush. On a timeout the size halves (floor 100); on a fast flush (< 60% of the timeout) it grows 10% (ceiling `MaxBatchSize`). This prevents a single burst from causing sustained head-of-line blocking. |
+| **Adaptive batch sizing** | `WithAdaptiveBatch(true)` | Adjusts the effective batch size after each flush. On a timeout the size quarters (floor 100); on a fast flush (< 60% of the timeout) it grows 10% (ceiling `MaxBatchSize`). The current size is shared across pods via a Redis key (10-minute TTL) so late-starting pods converge quickly. When `AdaptiveBatch` is off, shrinking on timeout still runs locally but the shared key is neither read nor written. |
 
 When a flush times out, the engine emits a structured `slog.Warn` and fires `RecordFlushTimeout` so
 operators can alert without parsing error strings. When a pod skips a band because another pod holds
@@ -573,7 +581,7 @@ Four opt-in features provide further control:
 | **Configurable payload TTL** | `WithDLQTTL(d)` | How long dead-letter payload hashes are kept. Zero retains the 7-day default. |
 | **Single-runner lock** | `WithDLQLock(true)` | A per-band `SET NX PX` advisory lock so only one replica processes a given band's DLQ per tick. The lock auto-expires after the DLQ interval, so a crashed replica does not block others. Other replicas skip the band and try again on the next tick. |
 | **Exponential backoff** | `WithDLQBackoff(base, max)` | After a key fails replay, its DLQ ZSET score is pushed to `now + base * 2^(attempt-1)` (capped at `max`, default 1h). `DrainDLQ` only fetches keys with score <= now, so deferred keys are skipped until their backoff elapses. Attempt counts are persisted in the payload hash. |
-| **Attempt cap** | `WithDLQMaxAttempts(n)` | Keys exceeding `n` replay attempts are parked (removed from the DLQ) with a WARN log. Zero means unlimited. |
+| **Attempt cap** | `WithDLQMaxAttempts(n)` | Keys exceeding `n` replay attempts are parked (moved to a dedicated parked set, payloads `PERSIST`-ed) with a WARN log. Works with or without `WithDLQBackoff`. Zero means unlimited. |
 
 For production deployments with auto-processing, the recommended baseline is:
 
@@ -780,7 +788,8 @@ non-noop recorder. More detail is in [`docs/issues/prometheus.md`](docs/issues/p
 | `WithFlushTimeout(d)` | `FlushWindow * 4` | Explicit flush context deadline; zero preserves the default multiplier |
 | `WithMaxBatchSize(n)` | `1000` | Keys per bulk write; volume trigger threshold |
 | `WithFlushLock(bool)` | `false` | Per-band Redis advisory lock; prevents multi-pod flush stampede |
-| `WithAdaptiveBatch(bool)` | `false` | Auto-tune batch size: halve on timeout, grow on fast flush |
+| `WithAdaptiveBatch(bool)` | `false` | Auto-tune batch size: quarter on timeout, grow 10% on fast flush; shared across pods via Redis |
+| `WithMaxRetryAttempts(n)` | unlimited | Dead-letter keys that fail `n` transient retries (`transient_retry_exhausted`) |
 | `WithKeyTTL(d)` | `30s` | Post-flush TTL for cold payloads; backlog trigger threshold |
 | `WithBatchedWrites(size, window)` | off | Pipeline concurrent `Write`s into shared round-trips |
 | `WithContentDedup(bool)` | `false` | Skip unchanged payloads (xxHash64) |
@@ -802,7 +811,7 @@ non-noop recorder. More detail is in [`docs/issues/prometheus.md`](docs/issues/p
 | `WithDLQTTL(d)` | `7d` | How long dead-letter payload hashes are kept; zero retains the default |
 | `WithDLQLock(bool)` | `false` | Per-band advisory lock; only one replica processes a band's DLQ per tick |
 | `WithDLQBackoff(base, max)` | off | Exponential backoff on failed DLQ replays; `max` defaults to `1h` if zero |
-| `WithDLQMaxAttempts(n)` | unlimited | Park keys exceeding `n` replay attempts |
+| `WithDLQMaxAttempts(n)` | unlimited | Park keys exceeding `n` replay attempts; works with or without `WithDLQBackoff` |
 | `WithHotSetSampleInterval(d)` | `30s` | `hot_set_size` sampling (uses SCAN); negative disables it |
 
 ## Errors
@@ -841,6 +850,8 @@ Every per-key and per-band key embeds `{band}` as a cluster hash tag. A namespac
 | `sl:{ns}:idem:{band}:{idemKey}` | `STRING` | `IdempotencyTTL` | `WriteIdempotent` guard |
 | `sl:{ns}:dlq:{band}` | `ZSET` scored by failure time (or next-retry time with backoff) | none (payloads `DLQTTL`, default 7 days) | Dead-letter queue |
 | `sl:{ns}:dlq_lock:{band}` | `STRING` | DLQ interval | Per-band advisory DLQ lock (opt-in via `WithDLQLock`) |
+| `sl:{ns}:parked:{band}` | `ZSET` scored by park time | none (payloads `PERSIST`-ed) | Parked DLQ keys that exceeded `MaxDLQAttempts` |
+| `sl:{ns}:adaptive_batch` | `STRING` | 10 minutes | Shared adaptive batch size across pods (opt-in via `WithAdaptiveBatch`) |
 | `sl:{ns}:flush_lock:{band}` | `STRING` | `FlushTimeout + 5s` | Per-band advisory flush lock (opt-in via `WithFlushLock`) |
 | `sl:{ns}:bcast` | `STREAM` | `MAXLEN ~ Retention` | L1 cross-pod broadcast |
 

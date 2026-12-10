@@ -5,6 +5,52 @@ All notable changes to sluice will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-10
+
+A correctness and resilience release. Eight production issues found during load testing are fixed,
+with zero acknowledged writes lost across all test runs. Tested against three builds (b316b17,
+1446509, cd444054 → a5a755c) on a 6-node Valkey cluster with real MongoDB sinks, 16–40 pods, and
+failure injection harnesses.
+
+### Fixed
+- **Livelock when sink acks after FlushTimeout (issue #1):** `AdaptiveBatch` is now always initialised — shrinking on timeout is unconditional (quarter, floor 100). Growth on fast flushes remains gated behind `WithAdaptiveBatch(true)`. This breaks the replay loop where an oversized batch times out every cycle. Committed records went from 0 to 17–23K in the slow-sink scenario.
+- **Derived flush timeout too short (issue #1b):** A `FlushWindow` of 250ms derived a 1s timeout, causing spurious timeouts. A 10-second floor (`minFlushTimeout`) now applies when no explicit `WithFlushTimeout` is set.
+- **MaxRetryAttempts deletes capped records (issue #2):** Transient-retry-capped keys are now dead-lettered with a 7-day DLQ TTL (`transient_retry_exhausted`) instead of being deleted. Capped keys remain in `transientKeys` so `subtractKeys` excludes them from `successKeys`, preventing `commitFlushed` from overwriting the DLQ TTL.
+- **DLQ park = delete (issue #3):** `ParkDLQKeys` now moves keys to a dedicated `sl:{ns}:parked:{band}` sorted set and calls `PERSIST` on their payloads (removes TTL). Previously, parked keys were committed (deleted) or left with the DLQ TTL. `DLQResult` now reports a separate `Parked` count.
+- **DLQMaxAttempts ignored without backoff (issue #4):** `deferFailedKeys` now persists the incremented attempt count even when `BackoffBase` is zero (defers with `retryAt = now`). Previously, the attempt counter was only written inside the backoff branch, so `rec.DLQAttempts` stayed 0 on every replay and the parking cap was never reached.
+- **Idle backlog drains only on the ticker (issue #5):** Flush-start jitter (`rand.Int64N(FlushWindow)`) spreads the initial tick of each band's goroutine across the window. Combined with backlog-triggered flushes, idle backlogs now drain in ~20s instead of 390s.
+- **Flush ticks align across pods (issue #6):** The same start jitter eliminates the thundering-herd flush storm when many pods start simultaneously. Duplicate factor dropped from 13.0x to 1.03x at 40 pods.
+- **Shutdown drain bypasses the lock (issue #7):** `lockedFlush` now returns `ErrFlushLockHeld` during drain instead of falling back to a lockless flush. The drain loop retries with exponential backoff (50ms → 1s cap, with jitter). Duplicate factor dropped from 3.78x to 1.00x at 4 pods.
+- **Lock released with expired flush context (issue #8):** Lock release now uses a fresh 2-second context instead of the (possibly expired) flush context. Release errors dropped from 45 to 0.
+- **Shared adaptive batch stuck at minimum (new issue):** Seed from and write-back to the `sl:{ns}:adaptive_batch` key are now gated on `cfg.AdaptiveBatch`. The key also gets a 10-minute TTL so a stale value from a slow-sink episode does not permanently pin new pods at the floor.
+
+### Added
+- **Configurable flush timeout:** `WithFlushTimeout(d)` replaces the hard-coded `FlushWindow * 4` multiplier. Zero preserves the default (with the new 10s floor).
+- **Per-band flush lock:** `WithFlushLock(true)` — advisory Redis lock so only one pod flushes a given band at a time.
+- **Adaptive batch sizing:** `WithAdaptiveBatch(true)` — auto-tune batch size: quarter on timeout, grow 10% on fast flush. Shared across pods via a Redis key with 10-minute TTL.
+- **Transient retry cap:** `WithMaxRetryAttempts(n)` dead-letters keys that fail `n` consecutive transient retries.
+- **DLQ per-band locking:** `WithDLQLock(true)` — only one replica processes a band's DLQ per tick.
+- **DLQ exponential backoff:** `WithDLQBackoff(base, max)` — per-key backoff on failed replays.
+- **DLQ attempt cap:** `WithDLQMaxAttempts(n)` — park keys exceeding the cap; works standalone without backoff.
+- **DLQ payload TTL:** `WithDLQTTL(d)` — configurable dead-letter payload retention (default 7 days).
+- **Parked key management:** `ParkDLQKeys`, `ParkedDepth`, `DrainParked` for inspecting and remediating parked records.
+- **Shared adaptive batch:** `GetAdaptiveBatchSize` / `SetAdaptiveBatchSize` on the shield, with a 10-minute TTL.
+- **Structured drain result:** `DrainAndClose` returns `DrainResult{RecordsFlushed, RecordsDeadLettered, RecordsAbandoned, FinalError}`.
+- **New metrics:** `RecordFlushTimeout`, `RecordFlushLockSkip`, `RecordTransientRetry`, `RecordOldestDirtyAge`, `RecordDLQParked`.
+- **New tests:** `TestParkDLQKeys_PersistsPayloads`, `TestDrainParked_ReturnsRecordsAndCleansUp`, `TestFlushLock_Contention`, `TestAdaptiveBatchSize_SharedViaRedis`, `TestParkedDepth_EmptyBand`, `TestDLQProcessor_MixedDeferAndPark`, `TestDLQProcessor_MaxAttemptsWithoutBackoff`, `TestAdaptiveBatch_QuarterOnTimeout`, `TestAdaptiveBatch_GrowDisabled_ShrinkStaysAtMin`, `TestFlushTimeout_*`, `TestSubtractKeys_*`.
+
+### Changed
+- **`MetricsRecorder` interface:** Gains `RecordFlushTimeout`, `RecordFlushLockSkip`, `RecordTransientRetry`, `RecordOldestDirtyAge`, and `RecordDLQParked`. Add no-op stubs if you implement the interface yourself.
+- **`DLQResult` struct:** Gains a `Parked` field. Parked keys are no longer counted in `Succeeded`.
+- **`shield.New()` signature:** Takes a 6th parameter (`dlqTTL time.Duration`). Pass `0` for the default (7 days). Only affects direct callers outside the builder.
+- **Adaptive batch quartering:** On timeout, the batch size is now divided by 4 (was halved). This converges faster to a sustainable size under sustained slow-sink conditions.
+
+### Known issues
+- **Item 9 (shared adaptive size):** The shared size helps only pods started after convergence. Pods starting simultaneously still time out once before converging.
+- **Item 10:** `MetricsRecorder` cannot be implemented outside the module (all methods are on internal types).
+- **Item 11:** A mixed v1.0.7 / v1.1.1 fleet leaks payloads that never expire. A repair sweep is needed after completing the rollout.
+- **Item 14 (tests):** Six hard-coded `localhost:6379` addresses remain in test files. Five test files use `FLUSHDB`.
+
 ## [1.1.0] - 2026-10-12
 
 ### Fixed
