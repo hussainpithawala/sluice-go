@@ -103,3 +103,17 @@ func TestAdaptiveBatch_RecoverFromTimeout(t *testing.T) {
 	assert.Greater(t, ab.Size(), 300)
 	assert.LessOrEqual(t, ab.Size(), 1000)
 }
+
+func TestAdaptiveBatch_GrowDisabled_ShrinkStaysAtMin(t *testing.T) {
+	ab := NewAdaptiveBatch(500, 100, 3*time.Second)
+	ab.GrowEnabled = false
+
+	ab.Adjust(0, true) // 125
+	ab.Adjust(0, true) // 100 (min)
+	assert.Equal(t, 100, ab.Size())
+
+	for i := 0; i < 50; i++ {
+		ab.Adjust(100*time.Millisecond, false)
+	}
+	assert.Equal(t, 100, ab.Size(), "without GrowEnabled, size cannot recover from min")
+}
