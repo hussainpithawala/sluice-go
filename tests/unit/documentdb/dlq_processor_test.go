@@ -606,3 +606,50 @@ func TestDLQProcessor_MixedDeferAndPark(t *testing.T) {
 	assert.Positive(t, result.Parked, "parked key should be counted in Parked")
 	assert.Positive(t, result.Failed, "deferred key should count as failed")
 }
+
+// TestDLQProcessor_MaxAttemptsWithoutBackoff proves that WithDLQMaxAttempts
+// works on its own (no BackoffBase). The attempt count must be persisted even
+// without backoff, so keys eventually exceed the cap and are parked.
+func TestDLQProcessor_MaxAttemptsWithoutBackoff(t *testing.T) {
+	const ns = "dlq_maxatt_nobo_unit"
+	rc := redisClient(t)
+	cleanRedisKeys(t, rc, ns)
+	t.Cleanup(func() { cleanRedisKeys(t, rc, ns) })
+
+	sh := dlqTestShield(t, ns)
+	fs := &allFailSink{}
+
+	keys := []string{"ck-nobo-a", "ck-nobo-b"}
+	seedDLQ(t, sh, ns, keys)
+	require.Positive(t, dlqDepth(t, ns))
+
+	cfg := dlq.Config{
+		Strategy:       dlq.Upsert,
+		MaxBatchSize:   1000,
+		MaxDLQAttempts: 3,
+	}
+
+	for i := 0; i < 3; i++ {
+		proc := dlq.NewProcessor(sh, fs, passThroughContract, dlqNoopMetrics{}, cfg)
+		_, err := proc.Process(context.Background())
+		require.NoError(t, err)
+	}
+
+	assert.Positive(t, dlqDepth(t, ns), "keys should still be in DLQ at attempt=3")
+
+	proc := dlq.NewProcessor(sh, fs, passThroughContract, dlqNoopMetrics{}, cfg)
+	result, err := proc.Process(context.Background())
+	require.NoError(t, err)
+
+	assert.Equal(t, len(keys), result.Parked, "all keys should be parked after exceeding max attempts")
+	assert.Zero(t, dlqDepth(t, ns), "DLQ should be empty after parking")
+
+	ctx := context.Background()
+	var totalParked int64
+	for band := 0; band < dlqProcBands; band++ {
+		n, err := sh.ParkedDepth(ctx, band)
+		require.NoError(t, err)
+		totalParked += n
+	}
+	assert.Equal(t, int64(len(keys)), totalParked, "parked keys should be in parked set")
+}

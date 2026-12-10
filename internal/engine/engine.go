@@ -149,8 +149,10 @@ func New(
 	}
 	ab := NewAdaptiveBatch(cfg.MaxBatchSize, 100, target*3/5)
 	ab.GrowEnabled = cfg.AdaptiveBatch
-	if shared, err := sh.GetAdaptiveBatchSize(context.Background()); err == nil && shared > 0 {
-		ab.Seed(shared)
+	if cfg.AdaptiveBatch {
+		if shared, err := sh.GetAdaptiveBatchSize(context.Background()); err == nil && shared > 0 {
+			ab.Seed(shared)
+		}
 	}
 	attempts := make([]map[string]int, cfg.BandCount)
 	for i := range attempts {
@@ -496,11 +498,13 @@ func (e *Engine) flushBand(ctx context.Context, band int) (FlushResult, error) {
 		}
 		if e.adaptive != nil && batchSize > 0 {
 			e.adaptive.Adjust(time.Since(start), timedOut)
-			if cur := int64(e.adaptive.Size()); cur != e.lastSharedBatch.Load() {
-				e.lastSharedBatch.Store(cur)
-				writeCtx, writeCancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = e.shield.SetAdaptiveBatchSize(writeCtx, int(cur))
-				writeCancel()
+			if e.cfg.AdaptiveBatch {
+				if cur := int64(e.adaptive.Size()); cur != e.lastSharedBatch.Load() {
+					e.lastSharedBatch.Store(cur)
+					writeCtx, writeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+					_ = e.shield.SetAdaptiveBatchSize(writeCtx, int(cur))
+					writeCancel()
+				}
 			}
 		}
 	}()

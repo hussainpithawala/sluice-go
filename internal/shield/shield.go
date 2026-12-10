@@ -1038,9 +1038,11 @@ func (s *Shield) GetAdaptiveBatchSize(ctx context.Context) (int, error) {
 }
 
 // SetAdaptiveBatchSize writes the shared adaptive batch size to Redis.
+// The key expires after 10 minutes so a stale value from a slow-sink episode
+// does not permanently pin every new pod at the minimum batch size.
 func (s *Shield) SetAdaptiveBatchSize(ctx context.Context, size int) error {
 	key := fmt.Sprintf("sl:%s:adaptive_batch", s.namespace)
-	if err := s.client.Set(ctx, key, size, 0).Err(); err != nil {
+	if err := s.client.Set(ctx, key, size, 10*time.Minute).Err(); err != nil {
 		return fmt.Errorf("sluice/shield: set adaptive batch size: %w", err)
 	}
 	return nil
